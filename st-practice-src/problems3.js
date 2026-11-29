@@ -125,6 +125,76 @@ const NEW = [
     { name: 'Normal light-off and stop', dt: 250, steps: [[2, { Air_Flow_OK: true }], [1, { Start_PB: true }], [10, { Start_PB: false }], [16, {}], [1, { Flame_Detected: true }], [13, {}], [10, {}], [1, { Stop_PB: true }], [4, { Stop_PB: false, Flame_Detected: false }]] },
     { name: 'No flame on trial, then reset', dt: 250, steps: [[2, { Air_Flow_OK: true }], [1, { Start_PB: true }], [26, { Start_PB: false }], [20, {}], [4, { Reset_PB: true }], [4, { Reset_PB: false }]] },
     { name: 'Air loss in purge, flame failure, stuck scanner, held Start', hidden: true, dt: 250, steps: [[2, { Air_Flow_OK: true }], [1, { Start_PB: true }], [15, {}], [4, { Air_Flow_OK: false }], [14, { Air_Flow_OK: true }], [14, {}], [1, { Flame_Detected: true }], [20, {}], [5, { Flame_Detected: false }], [4, { Stop_PB: true }], [4, { Stop_PB: false, Flame_Detected: true, Reset_PB: true }], [4, { Flame_Detected: false }], [4, { Reset_PB: false }], [8, {}], [1, { Start_PB: false }], [1, { Start_PB: true }], [5, { Flame_Detected: true }], [4, { Start_PB: false }]] }]
+},
+// ---------------- 2026-11-28 ----------------
+{
+  id: 'vfd-control-word', title: 'VFD control word and status word', diff: 'Medium', topics: ['Comms data', 'Bit manipulation', 'Interlocks', 'Timers'],
+  desc: `<p>A conveyor drive is controlled over EtherNet/IP. Each scan, build the <code>Control_Word</code> the PLC sends to the drive and decode the <code>Status_Word</code> the drive sends back.</p>
+<div class="scroll"><table class="tt"><tr><th>Bit</th><th>Control_Word (PLC → drive)</th><th>Status_Word (drive → PLC)</th></tr>
+<tr><td>0</td><td>Run</td><td>Ready</td></tr>
+<tr><td>1</td><td>Reverse</td><td>Running</td></tr>
+<tr><td>2</td><td>Fault reset</td><td>(not used)</td></tr>
+<tr><td>3</td><td>(always 0)</td><td>Faulted</td></tr>
+<tr><td>4</td><td>(always 0)</td><td>At speed</td></tr></table></div>
+<ul>
+<li>Build <code>Control_Word</code> from scratch every scan. Every bit not listed is 0.</li>
+<li>Run (bit 0) = <code>Run_Cmd</code> AND drive Ready AND NOT drive Faulted AND NOT <code>Fail_To_Start</code>.</li>
+<li>Reverse (bit 1) = <code>Reverse_Sel</code>.</li>
+<li>Fault reset (bit 2) is on while <code>Fault_Reset_PB</code> is held, but <b>only when <code>Run_Cmd</code> is off</b>. A reset with the run command on would restart the conveyor by surprise.</li>
+<li><code>Speed_Ref_Out</code> = <code>Speed_Ref</code> (0.01 Hz units) clamped to <b>0…6000</b>.</li>
+<li><code>Drive_Running</code>, <code>Drive_Faulted</code> and <code>At_Speed</code> copy status bits 1, 3 and 4. The drive also sets other bits (warnings, internal flags) that you must ignore.</li>
+<li><code>Fail_To_Start</code>: if the Run bit is on but the drive has not reported Running for <b>2 s without a break</b>, latch it. That drops the Run bit. The same reset condition as bit 2 clears it.</li>
+</ul>
+<p class="note">Scan time is 100 ms.</p>`,
+  tags: [
+    { name: 'Run_Cmd', type: 'BOOL', dir: 'in', d: 'From the sequence' },
+    { name: 'Reverse_Sel', type: 'BOOL', dir: 'in', d: '' },
+    { name: 'Fault_Reset_PB', type: 'BOOL', dir: 'in', d: '' },
+    { name: 'Speed_Ref', type: 'DINT', dir: 'in', d: '0.01 Hz units' },
+    { name: 'Status_Word', type: 'DINT', dir: 'in', d: 'From the drive' },
+    { name: 'Control_Word', type: 'DINT', dir: 'out', d: 'To the drive' },
+    { name: 'Speed_Ref_Out', type: 'DINT', dir: 'out', d: 'To the drive, 0…6000' },
+    { name: 'Drive_Running', type: 'BOOL', dir: 'out', d: 'Status bit 1' },
+    { name: 'Drive_Faulted', type: 'BOOL', dir: 'out', d: 'Status bit 3' },
+    { name: 'At_Speed', type: 'BOOL', dir: 'out', d: 'Status bit 4' },
+    { name: 'Fail_To_Start', type: 'BOOL', dir: 'out', d: 'Latched alarm' },
+    { name: 'Reset_Req', type: 'BOOL', dir: 'int', d: 'Reset allowed and pressed' },
+    { name: 'Fail_Tmr', type: 'FBD_TIMER', dir: 'int', d: 'TONR, 2 s' }],
+  starter: `Control_Word := 0;\nControl_Word.1 := Reverse_Sel;\n\nDrive_Running := Status_Word.1;\n`,
+  hints: ['Test single bits with Status_Word.3, not Status_Word = 8. The drive sets other bits too, so a whole-word compare breaks as soon as a warning bit comes on.', 'Work out Reset_Req := Fault_Reset_PB AND NOT Run_Cmd first and use it for both bit 2 and clearing Fail_To_Start. Time the fail-to-start with a TONR enabled by Control_Word.0 AND NOT Status_Word.1.'],
+  solution: `// reset only with the run command off\nReset_Req := Fault_Reset_PB AND NOT Run_Cmd;\nIF Reset_Req THEN\n  Fail_To_Start := 0;\nEND_IF;\n\n// build the control word fresh every scan\nControl_Word := 0;\nControl_Word.0 := Run_Cmd AND Status_Word.0 AND NOT Status_Word.3 AND NOT Fail_To_Start;\nControl_Word.1 := Reverse_Sel;\nControl_Word.2 := Reset_Req;\n\nIF Speed_Ref < 0 THEN\n  Speed_Ref_Out := 0;\nELSIF Speed_Ref > 6000 THEN\n  Speed_Ref_Out := 6000;\nELSE\n  Speed_Ref_Out := Speed_Ref;\nEND_IF;\n\n// decode single bits, ignore the rest\nDrive_Running := Status_Word.1;\nDrive_Faulted := Status_Word.3;\nAt_Speed      := Status_Word.4;\n\n// commanded to run but the drive never reports running\nFail_Tmr.PRE := 2000;\nFail_Tmr.TimerEnable := Control_Word.0 AND NOT Status_Word.1;\nTONR(Fail_Tmr);\nIF Fail_Tmr.DN THEN\n  Fail_To_Start := 1;\nEND_IF;\n`,
+  tests: [
+    { name: 'Start, reach speed, reverse, stop', dt: 100, steps: [[3, { Status_Word: 1, Speed_Ref: 3000 }], [5, { Run_Cmd: true }], [10, { Status_Word: 3 }], [10, { Status_Word: 19 }], [5, { Reverse_Sel: true }], [5, { Run_Cmd: false, Status_Word: 1 }]] },
+    { name: 'Fail to start, refused reset, reset', dt: 100, steps: [[3, { Status_Word: 1 }], [30, { Run_Cmd: true }], [5, { Fault_Reset_PB: true }], [5, { Run_Cmd: false }], [5, { Fault_Reset_PB: false }]] },
+    { name: 'Warning bits, clamps, drive fault, slow starts', hidden: true, dt: 100, steps: [[3, { Status_Word: 129, Speed_Ref: -50 }], [5, { Run_Cmd: true }], [10, { Status_Word: 131, Speed_Ref: 7500 }], [10, { Status_Word: 147 }], [5, { Status_Word: 139 }], [5, { Status_Word: 136 }], [5, { Fault_Reset_PB: true }], [5, { Run_Cmd: false }], [5, { Status_Word: 129, Fault_Reset_PB: false }], [15, { Run_Cmd: true }], [5, { Status_Word: 131 }], [15, { Status_Word: 129 }], [5, { Status_Word: 131 }], [5, { Run_Cmd: false, Status_Word: 129 }]] }]
+},
+{
+  id: 'valve-characterization', title: 'Valve characterization lookup table', diff: 'Hard', topics: ['Arrays', 'Analog scaling', 'Loops', 'Data validation'],
+  desc: `<p>The gas valve on a furnace burner has a non-linear flow curve: the first 30 % of travel passes much more gas than the last 30 %. To make the temperature loop behave the same at low and high fire, the PID output <code>Demand_Pct</code> goes through a characterization table before it drives the valve.</p>
+<p>The table is <code>Num_Points</code> breakpoints in <code>X_Table</code> (demand %) and <code>Y_Table</code> (valve position %). Only the first <code>Num_Points</code> entries are used; the rest may hold anything.</p>
+<ul>
+<li><b>Check the table every scan.</b> It is bad if <code>Num_Points</code> is outside <b>2…10</b>, or if <code>X_Table</code> is not <b>strictly increasing</b> over the used entries (two equal X values would divide by zero). A bad table sets <code>Table_Fault</code>, <code>Valve_Pos</code> = 0.0, <code>Segment</code> = −1 and <code>Clamped</code> = 0.</li>
+<li>Below the first breakpoint: <code>Valve_Pos</code> = first Y, <code>Segment</code> = 0, <code>Clamped</code> = 1. Above the last: last Y, <code>Segment</code> = <code>Num_Points</code> − 2, <code>Clamped</code> = 1. Exactly on an end breakpoint is not clamped.</li>
+<li>Otherwise find the segment <code>i</code>: the <b>first</b> i where <code>Demand_Pct</code> ≤ <code>X_Table[i+1]</code>. Interpolate:<br><code>Valve_Pos = Y[i] + (Demand_Pct − X[i]) × (Y[i+1] − Y[i]) ÷ (X[i+1] − X[i])</code>, and set <code>Segment</code> = i.</li>
+</ul>`,
+  tags: [
+    { name: 'Demand_Pct', type: 'REAL', dir: 'in', d: 'PID output' },
+    { name: 'X_Table', type: 'REAL', dim: 10, dir: 'in', d: 'ARRAY[0..9] OF REAL, demand %' },
+    { name: 'Y_Table', type: 'REAL', dim: 10, dir: 'in', d: 'ARRAY[0..9] OF REAL, valve %' },
+    { name: 'Num_Points', type: 'DINT', dir: 'in', d: 'Breakpoints used' },
+    { name: 'Valve_Pos', type: 'REAL', dir: 'out', d: 'To the valve' },
+    { name: 'Segment', type: 'DINT', dir: 'out', d: 'Segment used, −1 on fault' },
+    { name: 'Clamped', type: 'BOOL', dir: 'out', d: 'Demand outside the table' },
+    { name: 'Table_Fault', type: 'BOOL', dir: 'out', d: 'Bad table' },
+    { name: 'i', type: 'DINT', dir: 'int', d: 'Loop index' }],
+  starter: `// 1. check the table\nTable_Fault := 0;\nIF Num_Points < 2 OR Num_Points > 10 THEN\n  Table_Fault := 1;\nEND_IF;\n\n// 2. clamp or find the segment, then interpolate\n`,
+  hints: ['Check the length before you loop, and loop i from 0 TO Num_Points − 2 comparing X_Table[i+1] with X_Table[i]. Looping to 9 reads junk entries, and i+1 would run off the end of the array.', 'Handle below-first and above-last before searching. Then a WHILE Demand_Pct &gt; X_Table[i+1] loop starting at i = 0 always stops inside the table.'],
+  solution: `// 1. check the table\nTable_Fault := 0;\nIF Num_Points < 2 OR Num_Points > 10 THEN\n  Table_Fault := 1;\nELSE\n  FOR i := 0 TO Num_Points - 2 DO\n    IF X_Table[i + 1] <= X_Table[i] THEN\n      Table_Fault := 1;\n    END_IF;\n  END_FOR;\nEND_IF;\n\n// 2. clamp or interpolate\nClamped := 0;\nIF Table_Fault THEN\n  Valve_Pos := 0.0;\n  Segment := -1;\nELSIF Demand_Pct < X_Table[0] THEN\n  Valve_Pos := Y_Table[0];\n  Segment := 0;\n  Clamped := 1;\nELSIF Demand_Pct > X_Table[Num_Points - 1] THEN\n  Valve_Pos := Y_Table[Num_Points - 1];\n  Segment := Num_Points - 2;\n  Clamped := 1;\nELSE\n  // first segment whose right end is at or above the demand\n  i := 0;\n  WHILE Demand_Pct > X_Table[i + 1] DO\n    i := i + 1;\n  END_WHILE;\n  Segment := i;\n  Valve_Pos := Y_Table[i] + (Demand_Pct - X_Table[i]) * (Y_Table[i + 1] - Y_Table[i]) / (X_Table[i + 1] - X_Table[i]);\nEND_IF;\n`,
+  tests: (() => { const pad = a => a.concat(Array(10 - a.length).fill(0)); const T5 = { X_Table: pad([0, 25, 50, 75, 100]), Y_Table: pad([0, 10, 30, 60, 100]), Num_Points: 5 }; return [
+    { name: '5-point table, inside', steps: [[1, { ...T5, Demand_Pct: 12.5 }], [1, { Demand_Pct: 50 }], [1, { Demand_Pct: 87.5 }], [1, { Demand_Pct: 100 }], [1, { Demand_Pct: 0 }], [1, { Demand_Pct: 62.5 }]] },
+    { name: 'Outside the table', steps: [[1, { ...T5, Demand_Pct: -10 }], [1, { Demand_Pct: 120 }], [1, { Demand_Pct: 37.5 }]] },
+    { name: 'Full 10-point table, last segment', hidden: true, steps: [[1, { X_Table: [0, 10, 20, 30, 40, 50, 60, 70, 80, 90], Y_Table: [0, 5, 15, 30, 50, 70, 85, 95, 99, 100], Num_Points: 10, Demand_Pct: 85 }], [1, { Demand_Pct: 90 }], [1, { Demand_Pct: 95 }], [1, { Demand_Pct: 15 }], [1, { Demand_Pct: 0 }]] },
+    { name: 'Junk past Num_Points, bad tables', hidden: true, steps: [[1, { X_Table: pad([0, 50, 100, 5]), Y_Table: pad([0, 40, 100, 999]), Num_Points: 3, Demand_Pct: 75 }], [1, { Demand_Pct: 110 }], [1, { Num_Points: 4 }], [1, { Num_Points: 1 }], [1, { Num_Points: 11 }], [1, { Num_Points: 3, X_Table: pad([0, 50, 50, 5]) }], [1, { X_Table: pad([0, 50, 100, 5]), Demand_Pct: 25 }]] }]; })()
 }];
 
 PROBLEMS.push(...NEW);
