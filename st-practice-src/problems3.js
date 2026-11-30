@@ -195,6 +195,59 @@ const NEW = [
     { name: 'Outside the table', steps: [[1, { ...T5, Demand_Pct: -10 }], [1, { Demand_Pct: 120 }], [1, { Demand_Pct: 37.5 }]] },
     { name: 'Full 10-point table, last segment', hidden: true, steps: [[1, { X_Table: [0, 10, 20, 30, 40, 50, 60, 70, 80, 90], Y_Table: [0, 5, 15, 30, 50, 70, 85, 95, 99, 100], Num_Points: 10, Demand_Pct: 85 }], [1, { Demand_Pct: 90 }], [1, { Demand_Pct: 95 }], [1, { Demand_Pct: 15 }], [1, { Demand_Pct: 0 }]] },
     { name: 'Junk past Num_Points, bad tables', hidden: true, steps: [[1, { X_Table: pad([0, 50, 100, 5]), Y_Table: pad([0, 40, 100, 999]), Num_Points: 3, Demand_Pct: 75 }], [1, { Demand_Pct: 110 }], [1, { Num_Points: 4 }], [1, { Num_Points: 1 }], [1, { Num_Points: 11 }], [1, { Num_Points: 3, X_Table: pad([0, 50, 50, 5]) }], [1, { X_Table: pad([0, 50, 100, 5]), Demand_Pct: 25 }]] }]; })()
+},
+// ---------------- 2026-11-29 ----------------
+{
+  id: 'lag-filter', title: 'First-order lag filter for a noisy PV', diff: 'Medium', topics: ['Filtering', 'Analog', 'Clamping'],
+  desc: `<p>The level transmitter on a quench tank is noisy, and the agitator makes it bounce. Smooth it with a first-order lag (exponential) filter before it goes to the HMI and the alarm logic.</p>
+<ul>
+<li><code>K_Used</code> is <code>Filter_K</code> clamped to <b>0.0–1.0</b>. Use <code>K_Used</code> in the filter, never the raw constant. K = 1 means no filtering, K = 0 freezes the output.</li>
+<li>Each scan: <code>Filtered_PV := Filtered_PV + K_Used * (Raw_PV − Filtered_PV)</code>.</li>
+<li>On the <b>first scan</b> (use the internal <code>Init_Done</code> bit) and on every scan that <code>Reset_Filter</code> is on, load <code>Filtered_PV</code> straight from <code>Raw_PV</code> instead of filtering, so the output doesn't crawl up from 0.</li>
+<li>While <code>Input_Bad</code> is on (channel fault), hold <code>Filtered_PV</code> where it is. Don't filter, reset or initialize from a bad signal.</li>
+</ul>
+<p class="note">Example: with K = 0.5, starting at 0 with the raw value stepping to 16, the output goes 8, 12, 14, 15…</p>`,
+  tags: [
+    { name: 'Raw_PV', type: 'REAL', dir: 'in', d: 'Scaled level, %' },
+    { name: 'Filter_K', type: 'REAL', dir: 'in', d: 'Filter constant from the HMI' },
+    { name: 'Reset_Filter', type: 'BOOL', dir: 'in', d: 'Load output from raw' },
+    { name: 'Input_Bad', type: 'BOOL', dir: 'in', d: 'Channel fault' },
+    { name: 'Filtered_PV', type: 'REAL', dir: 'out', d: 'Smoothed level' },
+    { name: 'K_Used', type: 'REAL', dir: 'out', d: 'Clamped constant' },
+    { name: 'Init_Done', type: 'BOOL', dir: 'int', d: 'FALSE until the first good scan' }],
+  starter: `K_Used := Filter_K;\n// clamp K_Used to 0.0 .. 1.0\n\n`,
+  hints: ['Clamp with IF K_Used &lt; 0.0 THEN … ELSIF K_Used &gt; 1.0 THEN … END_IF. Logix ST has no LIMIT.', 'Wrap everything that changes Filtered_PV in IF NOT Input_Bad THEN. Inside it, IF Reset_Filter OR NOT Init_Done THEN load the raw value and set Init_Done, ELSE filter.'],
+  solution: `K_Used := Filter_K;\nIF K_Used < 0.0 THEN\n  K_Used := 0.0;\nELSIF K_Used > 1.0 THEN\n  K_Used := 1.0;\nEND_IF;\n\nIF NOT Input_Bad THEN\n  IF Reset_Filter OR NOT Init_Done THEN\n    Filtered_PV := Raw_PV;\n    Init_Done := 1;\n  ELSE\n    Filtered_PV := Filtered_PV + K_Used * (Raw_PV - Filtered_PV);\n  END_IF;\nEND_IF;\n`,
+  tests: [
+    { name: 'Step response, bad input, reset', steps: [[1, { Raw_PV: 0.0, Filter_K: 0.5 }], [1, { Raw_PV: 16.0 }], [1, {}], [1, {}], [1, { Input_Bad: true, Raw_PV: 1000.0 }], [2, {}], [1, { Input_Bad: false, Raw_PV: 16.0 }], [1, { Reset_Filter: true, Raw_PV: 40.0 }], [1, { Reset_Filter: false }]] },
+    { name: 'First scan, K out of range', hidden: true, steps: [[1, { Raw_PV: 64.0, Filter_K: 0.25 }], [1, { Raw_PV: 0.0 }], [1, {}], [1, { Filter_K: 2.0 }], [1, { Raw_PV: 20.0 }], [1, { Filter_K: -0.5, Raw_PV: 100.0 }], [3, {}], [1, { Filter_K: 0.5 }]] }]
+},
+{
+  id: 'fault-event-log', title: 'Fault event log from a status word', diff: 'Hard', topics: ['Bit manipulation', 'Arrays', 'Alarms', 'Edge detection'],
+  desc: `<p>A furnace's fault bits arrive packed in <code>Fault_Word</code>. Bits 0–15 are faults; bits 16–31 carry status information and must be ignored. Keep a log of the last 8 faults for the HMI.</p>
+<ul>
+<li><code>New_Faults</code> = the fault bits (0–15) that turned on <b>this scan</b>. A fault that stays on is logged once. A fault that clears and comes back is logged again.</li>
+<li>For each new fault, record its fault code (bit number + 1, so bit 0 is code 1) at <code>Log[0]</code> and push the older entries down one place. The entry in <code>Log[7]</code> falls off. 0 means an empty slot.</li>
+<li>If several faults come on in the same scan, log them from the lowest bit to the highest, so the highest bit ends up newest in <code>Log[0]</code>.</li>
+<li><code>Event_Count</code> counts every logged fault, including ones that fell off the end.</li>
+<li>While <code>Clear_Log</code> is on, set all 8 entries, <code>Event_Count</code> and <code>New_Faults</code> to 0 and log nothing. Keep tracking <code>Fault_Word</code> though: a fault that came on during the clear is <b>not</b> logged when the clear is released.</li>
+</ul>
+<p class="note">Bitwise <code>AND</code> and <code>NOT</code> work on DINTs. Indirect bit syntax: <code>New_Faults.[i]</code>.</p>`,
+  tags: [
+    { name: 'Fault_Word', type: 'DINT', dir: 'in', d: 'Bits 0–15 faults, 16–31 status' },
+    { name: 'Clear_Log', type: 'BOOL', dir: 'in', d: 'HMI clear button' },
+    { name: 'Log', type: 'DINT', dim: 8, dir: 'out', d: 'ARRAY[0..7], newest at [0]' },
+    { name: 'Event_Count', type: 'DINT', dir: 'out', d: 'Faults logged since clear' },
+    { name: 'New_Faults', type: 'DINT', dir: 'out', d: 'Fault bits that rose this scan' },
+    { name: 'Prev_Word', type: 'DINT', dir: 'int', d: 'Last scan\'s Fault_Word' },
+    { name: 'i', type: 'DINT', dir: 'int', d: 'Bit index' },
+    { name: 'j', type: 'DINT', dir: 'int', d: 'Log index' }],
+  starter: `New_Faults := Fault_Word AND NOT Prev_Word;\n\n// log each new fault here\n\nPrev_Word := Fault_Word;\n`,
+  hints: ['Rising bits of a whole word in one line: Fault_Word AND NOT Prev_Word. Then AND with 16#FFFF to drop the status bits.', 'To push the log down, loop FOR j := 7 TO 1 BY -1 DO Log[j] := Log[j - 1]. Looping upward copies Log[0] into every slot.'],
+  solution: `IF Clear_Log THEN\n  FOR j := 0 TO 7 DO\n    Log[j] := 0;\n  END_FOR;\n  Event_Count := 0;\n  New_Faults := 0;\nELSE\n  New_Faults := Fault_Word AND NOT Prev_Word AND 16#FFFF;\n  FOR i := 0 TO 15 DO\n    IF New_Faults.[i] THEN\n      FOR j := 7 TO 1 BY -1 DO\n        Log[j] := Log[j - 1];\n      END_FOR;\n      Log[0] := i + 1;\n      Event_Count := Event_Count + 1;\n    END_IF;\n  END_FOR;\nEND_IF;\n\nPrev_Word := Fault_Word;\n`,
+  tests: [
+    { name: 'Faults come, stay, clear and return', steps: [[1, { Fault_Word: 0 }], [1, { Fault_Word: 4 }], [3, {}], [1, { Fault_Word: 5 }], [1, { Fault_Word: 0 }], [1, { Fault_Word: 1 }]] },
+    { name: 'Same-scan faults, status bits, overflow, clear', hidden: true, steps: [[1, { Fault_Word: 0 }], [1, { Fault_Word: 10 }], [1, { Fault_Word: 1048586 }], [1, { Fault_Word: 0 }], [1, { Fault_Word: 65535 }], [1, { Fault_Word: 0, Clear_Log: true }], [1, { Fault_Word: 32 }], [1, { Clear_Log: false }], [2, { Fault_Word: 160 }]] }]
 }];
 
 PROBLEMS.push(...NEW);
