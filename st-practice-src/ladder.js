@@ -104,6 +104,10 @@ const LADDER = {
 'vfd-control-word': {
   sol: `XIC(Fault_Reset_PB) XIO(Run_Cmd) OTE(Reset_Req);\nXIC(Reset_Req) OTU(Fail_To_Start);\nCLR(Control_Word);\nXIC(Run_Cmd) XIC(Status_Word.0) XIO(Status_Word.3) XIO(Fail_To_Start) OTE(Control_Word.0);\nXIC(Reverse_Sel) OTE(Control_Word.1);\nXIC(Reset_Req) OTE(Control_Word.2);\nMOV(Speed_Ref,Speed_Ref_Out);\nLES(Speed_Ref,0) MOV(0,Speed_Ref_Out);\nGRT(Speed_Ref,6000) MOV(6000,Speed_Ref_Out);\nXIC(Status_Word.1) OTE(Drive_Running);\nXIC(Status_Word.3) OTE(Drive_Faulted);\nXIC(Status_Word.4) OTE(At_Speed);\nXIC(Control_Word.0) XIO(Status_Word.1) TON(Fail_Tmr,2000,0);\nXIC(Fail_Tmr.DN) OTL(Fail_To_Start);`,
   how: ['Rungs 0–1 work out the reset permissive once and use it to unlatch Fail_To_Start.', 'CLR zeroes the whole word, then one OTE per bit writes bits 0–2. XIC(Status_Word.0) style contacts read single bits, so other status bits never matter.', 'The speed clamp is a MOV of the raw value followed by two compare rungs that overwrite it. The later rung wins, as in IF/ELSIF.', 'The TON times "Run bit on but not running". Its DN latches Fail_To_Start, and on the next scan rung 3 drops the Run bit.']
+},
+'lag-filter': {
+  sol: `MOV(Filter_K,K_Used);\nLES(Filter_K,0.0) MOV(0.0,K_Used);\nGRT(Filter_K,1.0) MOV(1.0,K_Used);\nXIO(Input_Bad) XIC(Init_Done) XIO(Reset_Filter) CPT(Filtered_PV,Filtered_PV+K_Used*(Raw_PV-Filtered_PV));\nXIO(Input_Bad) BST XIO(Init_Done) NXB XIC(Reset_Filter) BND BST MOV(Raw_PV,Filtered_PV) NXB OTL(Init_Done) BND;`,
+  how: ['Rungs 0–2 clamp K: a MOV of the raw constant, then two compare rungs that overwrite it when it is out of range.', 'Rung 3 is the filter itself in one CPT. It only runs once initialized, without a reset and with a good input.', 'Rung 4 loads the raw value on the first scan or a reset, and latches Init_Done with an output branch. It comes after the filter rung, so on the first scan the filter is skipped and the load wins.']
 }
 };
 
