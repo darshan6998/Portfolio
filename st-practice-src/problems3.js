@@ -248,7 +248,82 @@ const NEW = [
   tests: [
     { name: 'Faults come, stay, clear and return', steps: [[1, { Fault_Word: 0 }], [1, { Fault_Word: 4 }], [3, {}], [1, { Fault_Word: 5 }], [1, { Fault_Word: 0 }], [1, { Fault_Word: 1 }]] },
     { name: 'Same-scan faults, status bits, overflow, clear', hidden: true, steps: [[1, { Fault_Word: 0 }], [1, { Fault_Word: 10 }], [1, { Fault_Word: 1048586 }], [1, { Fault_Word: 0 }], [1, { Fault_Word: 65535 }], [1, { Fault_Word: 0, Clear_Log: true }], [1, { Fault_Word: 32 }], [1, { Clear_Log: false }], [2, { Fault_Word: 160 }]] }]
-}];
+},
+// ---------------- 2026-11-30 ----------------
+{
+  id: 'shift-yield', title: 'Shift production counts and yield', diff: 'Easy', topics: ['Counters', 'Edge detection', 'REAL math'],
+  desc: `<p>A packaging line has two photo-eyes after the checkweigher: <code>Good_Eye</code> pulses for every good pack and <code>Reject_Eye</code> for every reject. Track the shift's production for the HMI.</p>
+<ul>
+<li>Count one part per <b>pulse</b> (rising edge). A pack that sits in front of an eye for several scans counts once.</li>
+<li><code>Total_Count</code> = <code>Good_Count</code> + <code>Reject_Count</code>.</li>
+<li><code>Yield_Pct</code> = good ÷ total × 100 as a REAL, so 2 good out of 3 shows 66.667, not 66. When <code>Total_Count</code> is 0, <code>Yield_Pct</code> is 0.0 (never divide by zero).</li>
+<li>On a <b>press</b> of <code>Shift_Change</code> (rising edge): copy <code>Good_Count</code> to <code>Last_Shift_Good</code> and <code>Yield_Pct</code> to <code>Last_Shift_Yield</code>, then zero both counts. Holding the button in must not keep zeroing: parts that pass while it is held count toward the new shift.</li>
+<li>A part on the same scan as the shift change counts toward the new shift.</li>
+</ul>`,
+  tags: [
+    { name: 'Good_Eye', type: 'BOOL', dir: 'in', d: 'Pulses per good pack' },
+    { name: 'Reject_Eye', type: 'BOOL', dir: 'in', d: 'Pulses per reject' },
+    { name: 'Shift_Change', type: 'BOOL', dir: 'in', d: 'HMI button' },
+    { name: 'Good_Count', type: 'DINT', dir: 'out', d: 'This shift' },
+    { name: 'Reject_Count', type: 'DINT', dir: 'out', d: 'This shift' },
+    { name: 'Total_Count', type: 'DINT', dir: 'out', d: 'This shift' },
+    { name: 'Yield_Pct', type: 'REAL', dir: 'out', d: 'Good ÷ total × 100' },
+    { name: 'Last_Shift_Good', type: 'DINT', dir: 'out', d: 'Saved at shift change' },
+    { name: 'Last_Shift_Yield', type: 'REAL', dir: 'out', d: 'Saved at shift change' },
+    { name: 'Good_Prev', type: 'BOOL', dir: 'int', d: 'Edge memory' },
+    { name: 'Rej_Prev', type: 'BOOL', dir: 'int', d: 'Edge memory' },
+    { name: 'Shift_Prev', type: 'BOOL', dir: 'int', d: 'Edge memory' }],
+  starter: `IF Good_Eye AND NOT Good_Prev THEN\n  Good_Count := Good_Count + 1;\nEND_IF;\nGood_Prev := Good_Eye;\n`,
+  hints: ['Do the shift change first in the scan, then count. That way a part on the same scan lands in the new shift, and the saved yield is the one from the end of the old shift.', 'Good_Count * 100 / Total_Count is all DINT math and truncates. Put a REAL in the expression (100.0) so the division happens in REAL, and guard it with IF Total_Count &gt; 0.'],
+  solution: `// shift change on the press, not the hold\nIF Shift_Change AND NOT Shift_Prev THEN\n  Last_Shift_Good := Good_Count;\n  Last_Shift_Yield := Yield_Pct;\n  Good_Count := 0;\n  Reject_Count := 0;\nEND_IF;\nShift_Prev := Shift_Change;\n\n// one count per pulse\nIF Good_Eye AND NOT Good_Prev THEN\n  Good_Count := Good_Count + 1;\nEND_IF;\nGood_Prev := Good_Eye;\n\nIF Reject_Eye AND NOT Rej_Prev THEN\n  Reject_Count := Reject_Count + 1;\nEND_IF;\nRej_Prev := Reject_Eye;\n\nTotal_Count := Good_Count + Reject_Count;\nIF Total_Count > 0 THEN\n  Yield_Pct := Good_Count * 100.0 / Total_Count;\nELSE\n  Yield_Pct := 0.0;\nEND_IF;\n`,
+  tests: (() => { const G = [[1, { Good_Eye: true }], [1, { Good_Eye: false }]], R = [[1, { Reject_Eye: true }], [1, { Reject_Eye: false }]], S = [[1, { Shift_Change: true }], [1, { Shift_Change: false }]]; return [
+    { name: 'Count a shift, change shift', steps: [[1, {}], ...G, ...G, ...G, ...R, ...S, ...G] },
+    { name: 'Empty shift, long pulses, 2 of 3, held shift button', hidden: true, steps: [[1, {}], ...S, [4, { Good_Eye: true }], [1, { Good_Eye: false }], ...G, ...R, [3, { Shift_Change: true }], ...G, ...G, [3, {}], [1, { Shift_Change: false }], ...R, ...R, ...R, ...R, ...R, ...R, ...S] }]; })()
+},
+{
+  id: 'rotary-indexer', title: 'Rotary index table, shortest path', diff: 'Hard', topics: ['Motion', 'Positioning', 'MOD', 'Edge detection', 'Timers'],
+  desc: `<p>A rotary index table has 8 stations, numbered 0–7. The motor turns it clockwise (<code>Motor_CW</code>) or counter-clockwise (<code>Motor_CCW</code>). There is no encoder: <code>Index_Prox</code> is ON while the table sits at a station and turns OFF between stations. Track the position in <code>Table_Pos</code> (starts at 0) and move to the requested station the short way round.</p>
+<ul>
+<li>On a <b>press</b> of <code>Go_PB</code> (rising edge), when the table is not moving and not jammed:
+  <ul><li>If <code>Target</code> is outside 0–7, set <code>Bad_Target</code> and don't move. A valid Go clears <code>Bad_Target</code>.</li>
+  <li>Otherwise latch <code>Target</code> into <code>Dest</code>. Changing <code>Target</code> during a move has no effect.</li>
+  <li>Clockwise distance = (Dest − Table_Pos + 8) MOD 8. If it is 0, don't move. If it is <b>4 or less</b>, go clockwise (a tie at 4 goes clockwise); otherwise go counter-clockwise.</li></ul></li>
+<li>While moving, each <b>rising edge</b> of <code>Index_Prox</code> is one station: add 1 going clockwise, subtract 1 going counter-clockwise, wrapping 7 → 0 and 0 → 7. Stop as soon as <code>Table_Pos</code> = <code>Dest</code>. Ignore prox edges while stopped.</li>
+<li><code>Steps_To_Go</code> = stations left in the current direction while moving, 0 when stopped.</li>
+<li><b>Jam:</b> if the table is moving and <code>Index_Prox</code> stays OFF for <b>3 s</b>, latch <code>Jam</code> and stop. <code>Go_PB</code> is ignored while jammed. <code>Reset_PB</code> clears <code>Jam</code>; the table then waits for a new Go.</li>
+<li><code>In_Position</code> = not moving AND not jammed AND <code>Table_Pos</code> = <code>Dest</code>.</li>
+</ul>
+<p class="note">Scan time is 100 ms. In Logix, MOD of a negative number is negative (−3 MOD 8 = −3), which is why the +8 is there.</p>`,
+  tags: [
+    { name: 'Go_PB', type: 'BOOL', dir: 'in', d: 'Start a move' },
+    { name: 'Target', type: 'DINT', dir: 'in', d: 'Requested station 0–7' },
+    { name: 'Index_Prox', type: 'BOOL', dir: 'in', d: 'ON at a station' },
+    { name: 'Reset_PB', type: 'BOOL', dir: 'in', d: 'Jam reset' },
+    { name: 'Motor_CW', type: 'BOOL', dir: 'out', d: '' },
+    { name: 'Motor_CCW', type: 'BOOL', dir: 'out', d: '' },
+    { name: 'Table_Pos', type: 'DINT', dir: 'out', d: 'Tracked station 0–7' },
+    { name: 'Dest', type: 'DINT', dir: 'out', d: 'Latched target' },
+    { name: 'Steps_To_Go', type: 'DINT', dir: 'out', d: 'Stations left' },
+    { name: 'In_Position', type: 'BOOL', dir: 'out', d: '' },
+    { name: 'Bad_Target', type: 'BOOL', dir: 'out', d: '' },
+    { name: 'Jam', type: 'BOOL', dir: 'out', d: 'Latched' },
+    { name: 'Moving', type: 'BOOL', dir: 'int', d: 'Move in progress' },
+    { name: 'Dir_CW', type: 'BOOL', dir: 'int', d: 'TRUE = clockwise' },
+    { name: 'Diff', type: 'DINT', dir: 'int', d: 'Clockwise distance' },
+    { name: 'Go_Prev', type: 'BOOL', dir: 'int', d: 'Edge memory' },
+    { name: 'Go_Edge', type: 'BOOL', dir: 'int', d: 'One-scan pulse' },
+    { name: 'Index_Prev', type: 'BOOL', dir: 'int', d: 'Edge memory' },
+    { name: 'Index_Edge', type: 'BOOL', dir: 'int', d: 'One-scan pulse' },
+    { name: 'Jam_Tmr', type: 'FBD_TIMER', dir: 'int', d: 'TONR, 3 s' }],
+  starter: `Go_Edge := Go_PB AND NOT Go_Prev;\nGo_Prev := Go_PB;\nIndex_Edge := Index_Prox AND NOT Index_Prev;\nIndex_Prev := Index_Prox;\n\nIF Go_Edge AND NOT Moving AND NOT Jam THEN\n  // check Target, latch Dest, pick a direction\nEND_IF;\n`,
+  hints: ['Pick the direction once, at the Go press, and keep it in Dir_CW. Diff := (Dest − Table_Pos + 8) MOD 8 is always 0–7, so Diff &lt;= 4 means clockwise is the short way. Without the +8, going from 6 to 3 gives −3 and sends the table the long way.', 'Wrap the position with MOD too: clockwise (Table_Pos + 1) MOD 8, counter-clockwise (Table_Pos + 7) MOD 8. For the jam, enable a TONR with Moving AND NOT Index_Prox; every station resets it.'],
+  solution: `Go_Edge := Go_PB AND NOT Go_Prev;\nGo_Prev := Go_PB;\nIndex_Edge := Index_Prox AND NOT Index_Prev;\nIndex_Prev := Index_Prox;\n\nIF Reset_PB THEN\n  Jam := 0;\nEND_IF;\n\n// start a move\nIF Go_Edge AND NOT Moving AND NOT Jam THEN\n  IF Target < 0 OR Target > 7 THEN\n    Bad_Target := 1;\n  ELSE\n    Bad_Target := 0;\n    Dest := Target;\n    Diff := (Dest - Table_Pos + 8) MOD 8;\n    IF Diff <> 0 THEN\n      Dir_CW := Diff <= 4;\n      Moving := 1;\n    END_IF;\n  END_IF;\nEND_IF;\n\n// count stations\nIF Moving AND Index_Edge THEN\n  IF Dir_CW THEN\n    Table_Pos := (Table_Pos + 1) MOD 8;\n  ELSE\n    Table_Pos := (Table_Pos + 7) MOD 8;\n  END_IF;\n  IF Table_Pos = Dest THEN\n    Moving := 0;\n  END_IF;\nEND_IF;\n\n// jam watchdog\nJam_Tmr.PRE := 3000;\nJam_Tmr.TimerEnable := Moving AND NOT Index_Prox;\nTONR(Jam_Tmr);\nIF Jam_Tmr.DN THEN\n  Jam := 1;\n  Moving := 0;\nEND_IF;\n\nMotor_CW := Moving AND Dir_CW;\nMotor_CCW := Moving AND NOT Dir_CW;\nIF NOT Moving THEN\n  Steps_To_Go := 0;\nELSIF Dir_CW THEN\n  Steps_To_Go := (Dest - Table_Pos + 8) MOD 8;\nELSE\n  Steps_To_Go := (Table_Pos - Dest + 8) MOD 8;\nEND_IF;\nIn_Position := NOT Moving AND NOT Jam AND Table_Pos = Dest;\n`,
+  tests: (() => { const St = [[5, { Index_Prox: false }], [4, { Index_Prox: true }]], Go = t => [[1, { Go_PB: true, Target: t }], [1, { Go_PB: false }]]; return [
+    { name: 'Two stations CW, then 2 → 7 CCW', dt: 100, steps: [[3, { Index_Prox: true, Target: 0 }], ...Go(2), ...St, ...St, [3, {}], ...Go(7), ...St, ...St, ...St, [3, {}]] },
+    { name: 'Tie, long pulse, target change, negative MOD', hidden: true, dt: 100, steps: [[3, { Index_Prox: true, Target: 0 }], ...Go(0), ...Go(4), ...St, [5, { Index_Prox: false, Target: 1 }], [8, { Index_Prox: true }], ...Go(1), ...St, ...St, [3, {}], ...Go(6), ...St, ...St, [3, {}], ...Go(3), ...St, ...St, ...St, [3, {}]] },
+    { name: 'Jam, ignored Go, prox while stopped, bad target', hidden: true, dt: 100, steps: [[3, { Index_Prox: true, Target: 3 }], [1, { Go_PB: true }], [5, { Go_PB: false, Index_Prox: false }], [4, { Index_Prox: true }], [25, { Index_Prox: false }], [10, {}], [1, { Go_PB: true }], [3, { Go_PB: false }], [3, { Index_Prox: true, Reset_PB: true }], [3, { Reset_PB: false }], ...Go(9), [3, {}], ...Go(3), ...St, ...St, [3, {}]] }]; })()
+}
+];
 
 PROBLEMS.push(...NEW);
 })();
