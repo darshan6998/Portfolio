@@ -322,6 +322,64 @@ const NEW = [
     { name: 'Two stations CW, then 2 → 7 CCW', dt: 100, steps: [[3, { Index_Prox: true, Target: 0 }], ...Go(2), ...St, ...St, [3, {}], ...Go(7), ...St, ...St, ...St, [3, {}]] },
     { name: 'Tie, long pulse, target change, negative MOD', hidden: true, dt: 100, steps: [[3, { Index_Prox: true, Target: 0 }], ...Go(0), ...Go(4), ...St, [5, { Index_Prox: false, Target: 1 }], [8, { Index_Prox: true }], ...Go(1), ...St, ...St, [3, {}], ...Go(6), ...St, ...St, [3, {}], ...Go(3), ...St, ...St, ...St, [3, {}]] },
     { name: 'Jam, ignored Go, prox while stopped, bad target', hidden: true, dt: 100, steps: [[3, { Index_Prox: true, Target: 3 }], [1, { Go_PB: true }], [5, { Go_PB: false, Index_Prox: false }], [4, { Index_Prox: true }], [25, { Index_Prox: false }], [10, {}], [1, { Go_PB: true }], [3, { Go_PB: false }], [3, { Index_Prox: true, Reset_PB: true }], [3, { Reset_PB: false }], ...Go(9), [3, {}], ...Go(3), ...St, ...St, [3, {}]] }]; })()
+},
+// ---------------- 2026-12-01 ----------------
+{
+  id: 'two-hand-control', title: 'Two-hand press control (anti-tie-down)', diff: 'Medium', topics: ['Safety', 'Interlocks', 'Timers'],
+  desc: `<p>A small hydraulic press is started with two palm buttons, <code>Left_PB</code> and <code>Right_PB</code>, so both of the operator's hands are clear of the die. Build the two-hand control logic.</p>
+<ul>
+<li><b>Concurrency:</b> <code>Press_Down</code> turns on only if both buttons are pressed within <b>0.5 s</b> of each other. Time the window from the moment the <b>first</b> button goes in. If the second button comes later than that, there is no stroke.</li>
+<li><b>Hold to run:</b> <code>Press_Down</code> stays on only while both buttons are held. Releasing either one drops it straight away.</li>
+<li><b>Anti-repeat:</b> after a stroke ends, or after a missed window, <b>both</b> buttons must be released before a new stroke is allowed. Letting go of one hand and pressing it again while the other is still held (a tied-down button) must not start a stroke.</li>
+<li>Add 1 to <code>Cycle_Count</code> each time <code>Press_Down</code> turns on.</li>
+</ul>
+<p class="note">Scan time is 100 ms. Real two-hand control goes through a safety-rated relay or a GuardLogix controller. This is the standard logic it carries out.</p>`,
+  tags: [
+    { name: 'Left_PB', type: 'BOOL', dir: 'in', d: 'Palm button' },
+    { name: 'Right_PB', type: 'BOOL', dir: 'in', d: 'Palm button' },
+    { name: 'Press_Down', type: 'BOOL', dir: 'out', d: 'Press stroke valve' },
+    { name: 'Cycle_Count', type: 'DINT', dir: 'out', d: 'Strokes since power-up' },
+    { name: 'Armed', type: 'BOOL', dir: 'int', d: 'Both hands were off' },
+    { name: 'Win_Tmr', type: 'FBD_TIMER', dir: 'int', d: 'TONR, 0.5 s window' }],
+  starter: `// arm only when both hands are off the buttons\nIF NOT Left_PB AND NOT Right_PB THEN\n  Armed := 1;\nEND_IF;\n\nWin_Tmr.PRE := 500;\n`,
+  hints: ['Enable the window TONR with Left_PB OR Right_PB. It starts with the first button and only resets once both are released, so DN means "the window has passed".', 'Clear Armed when a stroke starts, and also when the window runs out without a stroke. Only "both released" sets it again.'],
+  solution: `// arm only when both hands are off the buttons\nIF NOT Left_PB AND NOT Right_PB THEN\n  Armed := 1;\nEND_IF;\n\n// window starts with the first button\nWin_Tmr.PRE := 500;\nWin_Tmr.TimerEnable := Left_PB OR Right_PB;\nTONR(Win_Tmr);\n\nIF Armed AND Left_PB AND Right_PB AND NOT Win_Tmr.DN THEN\n  Press_Down := 1;\n  Armed := 0;\n  Cycle_Count := Cycle_Count + 1;\nEND_IF;\n\n// missed the window: wait for both hands off\nIF Armed AND Win_Tmr.DN THEN\n  Armed := 0;\nEND_IF;\n\nIF NOT (Left_PB AND Right_PB) THEN\n  Press_Down := 0;\nEND_IF;\n`,
+  tests: [
+    { name: 'Good stroke, tied-down retry, second stroke', dt: 100, steps: [[2, {}], [2, { Left_PB: true }], [4, { Right_PB: true }], [8, {}], [4, { Left_PB: false }], [4, { Left_PB: true }], [4, { Left_PB: false, Right_PB: false }], [4, { Left_PB: true, Right_PB: true }], [3, { Right_PB: false }]] },
+    { name: 'Late second hand, re-press while held, right first', hidden: true, dt: 100, steps: [[2, {}], [12, { Left_PB: true }], [4, { Right_PB: true }], [4, { Left_PB: false }], [4, { Left_PB: true }], [4, { Left_PB: false }], [12, {}], [4, { Left_PB: true }], [4, { Left_PB: false, Right_PB: false }], [2, { Right_PB: true }], [4, { Left_PB: true }], [4, { Right_PB: false }], [4, { Left_PB: false }], [1, { Left_PB: true, Right_PB: true }], [1, { Left_PB: false }], [1, { Left_PB: true }], [3, {}], [4, { Left_PB: false, Right_PB: false }]] }]
+},
+{
+  id: 'zpa-conveyor', title: 'Zero-pressure accumulation conveyor', diff: 'Hard', topics: ['Conveyors', 'Arrays', 'Bitwise', 'Edge detection'],
+  desc: `<p>A roller conveyor is split into 8 zones that each have their own drive and photo-eye. Zone 0 is at the discharge end and zone 7 at the infeed, so product flows from zone 7 toward zone 0. Cartons must stop with gaps between them, never pushing on each other (zero-pressure accumulation).</p>
+<ul>
+<li>A zone runs when it is <b>empty</b> (its <code>Zone_Eye[i]</code> is off), <b>or</b> when the zone downstream of it is running this scan. So a blocked zone stops only when the zone in front of it has stopped.</li>
+<li>What counts as "downstream running" for zone 0 is the release: a <b>press</b> of <code>Release_PB</code> (rising edge) while <code>Zone_Eye[0]</code> is blocked starts a release. The release ends when <code>Zone_Eye[0]</code> goes clear. Each press lets exactly one carton go: holding the button in must not release the next carton that arrives. A press while zone 0 is empty does nothing.</li>
+<li>Starting is a cascade: when zone 0 starts, every blocked zone behind it that is waiting on it must start <b>on the same scan</b>, not one zone per scan.</li>
+<li>A zone with <code>Zone_Fault[i]</code> on never runs, and zones behind it treat it as stopped.</li>
+<li>When <code>Enable</code> is off, no zone runs and any release in progress is cancelled.</li>
+<li><code>Run_Word</code>: bit <i>i</i> = <code>Zone_Run[i]</code>, every other bit 0 (sent to the HMI as one DINT).</li>
+<li><code>Accum_Count</code> = number of zones that are blocked and not running. <code>Line_Full</code> is TRUE when all 8 are.</li>
+</ul>`,
+  tags: [
+    { name: 'Enable', type: 'BOOL', dir: 'in', d: 'Line running' },
+    { name: 'Zone_Eye', type: 'BOOL', dim: 8, dir: 'in', d: 'ARRAY[0..7], TRUE = blocked' },
+    { name: 'Zone_Fault', type: 'BOOL', dim: 8, dir: 'in', d: 'ARRAY[0..7], drive faulted' },
+    { name: 'Release_PB', type: 'BOOL', dir: 'in', d: 'Release one carton' },
+    { name: 'Zone_Run', type: 'BOOL', dim: 8, dir: 'out', d: 'ARRAY[0..7], drive outputs' },
+    { name: 'Run_Word', type: 'DINT', dir: 'out', d: 'Bit i = zone i running' },
+    { name: 'Accum_Count', type: 'DINT', dir: 'out', d: 'Zones holding a carton' },
+    { name: 'Line_Full', type: 'BOOL', dir: 'out', d: '' },
+    { name: 'Releasing', type: 'BOOL', dir: 'int', d: 'Release in progress' },
+    { name: 'Rel_Prev', type: 'BOOL', dir: 'int', d: 'Edge memory' },
+    { name: 'Down_Run', type: 'BOOL', dir: 'int', d: 'Zone in front is running' },
+    { name: 'i', type: 'DINT', dir: 'int', d: 'Zone index' }],
+  starter: `Run_Word := 0;\nAccum_Count := 0;\nFOR i := 0 TO 7 DO\n  Zone_Run[i] := 0;\nEND_FOR;\n`,
+  hints: ['Walk the zones from 0 up to 7, carrying "the zone in front is running" in a BOOL. Start it at Releasing for zone 0. Going the other way reads last scan\'s value for the zone in front, so the cascade takes 8 scans.', 'Set Releasing only on the rising edge of Release_PB with zone 0 blocked, and clear it whenever zone 0 is clear or Enable is off. Bits of Run_Word can be written with Run_Word.[i].'],
+  solution: `// one carton per press of Release_PB\nIF Release_PB AND NOT Rel_Prev AND Zone_Eye[0] THEN\n  Releasing := 1;\nEND_IF;\nRel_Prev := Release_PB;\nIF NOT Zone_Eye[0] OR NOT Enable THEN\n  Releasing := 0;\nEND_IF;\n\n// discharge end first, so each zone sees this scan's result\nDown_Run := Releasing;\nRun_Word := 0;\nAccum_Count := 0;\nFOR i := 0 TO 7 DO\n  Zone_Run[i] := Enable AND NOT Zone_Fault[i] AND (NOT Zone_Eye[i] OR Down_Run);\n  Down_Run := Zone_Run[i];\n  Run_Word.[i] := Zone_Run[i];\n  IF Zone_Eye[i] AND NOT Zone_Run[i] THEN\n    Accum_Count := Accum_Count + 1;\n  END_IF;\nEND_FOR;\nLine_Full := (Accum_Count = 8);\n`,
+  tests: (() => { const Z = s => s.split('').map(c => c === '1'), OK = Z('00000000'); return [
+    { name: 'Accumulate, release one, fill up', steps: [[2, { Enable: true, Zone_Eye: Z('11100000'), Zone_Fault: OK }], [1, { Release_PB: true }], [2, { Release_PB: false }], [1, { Zone_Eye: Z('01100000') }], [2, { Zone_Eye: Z('11000000') }], [2, { Zone_Eye: Z('11111111') }]] },
+    { name: 'Same-scan cascade, held release, empty-zone press', hidden: true, steps: [[2, { Enable: true, Zone_Eye: Z('11110000'), Zone_Fault: OK }], [1, { Release_PB: true }], [1, { Zone_Eye: Z('01110000') }], [1, { Zone_Eye: Z('11100000') }], [2, {}], [1, { Release_PB: false }], [1, { Zone_Eye: Z('01100000') }], [1, { Release_PB: true }], [2, { Zone_Eye: Z('11000000') }], [1, { Release_PB: false }]] },
+    { name: 'Faulted zone, disable cancels release', hidden: true, steps: [[2, { Enable: true, Zone_Eye: Z('00001111'), Zone_Fault: Z('00010000') }], [2, { Zone_Fault: OK }], [2, { Zone_Eye: Z('10000000'), Zone_Fault: Z('00000100') }], [1, { Release_PB: true }], [1, { Release_PB: false }], [3, { Enable: false }], [3, { Enable: true }], [2, { Zone_Eye: Z('11111111'), Zone_Fault: OK }]] }]; })()
 }
 ];
 
