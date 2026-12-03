@@ -120,6 +120,14 @@ const LADDER = {
 'two-hand-control': {
   sol: `XIO(Left_PB) XIO(Right_PB) OTL(Armed);\nBST XIC(Left_PB) NXB XIC(Right_PB) BND TON(Win_Tmr,500,0);\nXIC(Armed) XIC(Left_PB) XIC(Right_PB) XIO(Win_Tmr.DN) BST OTL(Press_Down) NXB OTU(Armed) NXB ADD(Cycle_Count,1,Cycle_Count) BND;\nXIC(Armed) XIC(Win_Tmr.DN) OTU(Armed);\nBST XIO(Left_PB) NXB XIO(Right_PB) BND OTU(Press_Down);`,
   how: ['Rung 0 arms the circuit only with both hands off: two XIO contacts in series.', 'Rung 1 times the window with a TON whose rung is the two buttons in parallel, so it starts with the first hand and resets only when both are off.', 'Rung 2 starts the stroke: armed, both buttons, window not done. One output branch latches Press_Down, unlatches Armed and counts. Rung 3 disarms on a missed window, and rung 4 unlatches the stroke if either button is out (XIO contacts in parallel make an OR).']
+},
+'sump-pump-down': {
+  sol: `GEQ(Level_Pct,70.0) OTL(Demand);\nLEQ(Level_Pct,30.0) OTU(Demand);\nXIC(Demand) XIC(Overload_OK) OTE(Pump_Run);\nXIC(Pump_Run) XIO(Run_Prev) ADD(Pump_Starts,1,Pump_Starts);\nXIC(Pump_Run) OTE(Run_Prev);\nGEQ(Level_Pct,90.0) OTL(High_Alarm);\nLES(Level_Pct,85.0) OTU(High_Alarm);`,
+  how: ['Rungs 0 and 1 are the hysteresis: OTL Demand at 70 % or more, OTU it at 30 % or less. Between the two, neither rung fires and the latch holds.', 'Rung 2 drives the starter from the demand and the overload contact in series.', 'Rungs 3 and 4 count starts with an edge pair: XIC Pump_Run, XIO Run_Prev into an ADD, then store Pump_Run for next scan. Rungs 5 and 6 latch and unlatch the high alarm the same way as the demand.']
+},
+'encoder-rollover': {
+  sol: `XIO(Init_Done) BST MOV(Enc_Count,Last_Count) NXB OTL(Init_Done) BND;\nSUB(Enc_Count,Last_Count,Delta);\nGRT(Delta,32767) SUB(Delta,65536,Delta);\nLES(Delta,-32768) ADD(Delta,65536,Delta);\nMOV(Enc_Count,Last_Count);\nBST GRT(Delta,4000) NXB LES(Delta,-4000) BND OTL(Enc_Fault);\nXIO(Enc_Fault) ADD(Total_Counts,Delta,Total_Counts);\nXIC(Home_PB) XIO(Home_Prev) BST CLR(Total_Counts) NXB OTU(Enc_Fault) BND;\nXIC(Home_PB) OTE(Home_Prev);\nCPT(Position_mm,Total_Counts/40.0);`,
+  how: ['Rung 0 runs once: with Init_Done still off it copies the count into Last_Count and latches Init_Done, so the first Delta is 0.', 'Rungs 1–4 take the difference, fix the wrap with a GRT/SUB and a LES/ADD (only one of them can be true), then store the count for next scan.', 'Rung 5 latches the fault on a jump bigger than 4000 either way (two compares in parallel make an OR). Rung 6 adds Delta only while not faulted, and it comes after rung 5 so a bad Delta is never added.', 'Rungs 7 and 8 home on the rising edge, clearing the total and the fault. Rung 9 is a CPT with 40.0 so the division is done in REAL.']
 }
 };
 

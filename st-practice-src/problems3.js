@@ -380,6 +380,59 @@ const NEW = [
     { name: 'Accumulate, release one, fill up', steps: [[2, { Enable: true, Zone_Eye: Z('11100000'), Zone_Fault: OK }], [1, { Release_PB: true }], [2, { Release_PB: false }], [1, { Zone_Eye: Z('01100000') }], [2, { Zone_Eye: Z('11000000') }], [2, { Zone_Eye: Z('11111111') }]] },
     { name: 'Same-scan cascade, held release, empty-zone press', hidden: true, steps: [[2, { Enable: true, Zone_Eye: Z('11110000'), Zone_Fault: OK }], [1, { Release_PB: true }], [1, { Zone_Eye: Z('01110000') }], [1, { Zone_Eye: Z('11100000') }], [2, {}], [1, { Release_PB: false }], [1, { Zone_Eye: Z('01100000') }], [1, { Release_PB: true }], [2, { Zone_Eye: Z('11000000') }], [1, { Release_PB: false }]] },
     { name: 'Faulted zone, disable cancels release', hidden: true, steps: [[2, { Enable: true, Zone_Eye: Z('00001111'), Zone_Fault: Z('00010000') }], [2, { Zone_Fault: OK }], [2, { Zone_Eye: Z('10000000'), Zone_Fault: Z('00000100') }], [1, { Release_PB: true }], [1, { Release_PB: false }], [3, { Enable: false }], [3, { Enable: true }], [2, { Zone_Eye: Z('11111111'), Zone_Fault: OK }]] }]; })()
+},
+// ---------------- 2026-12-02 ----------------
+{
+  id: 'sump-pump-down', title: 'Sump pump-down with level hysteresis', diff: 'Easy', topics: ['Hysteresis', 'Interlocks', 'Edge detection'],
+  desc: `<p>A sump under a furnace quench area collects cooling water. A level transmitter gives <code>Level_Pct</code> (0–100 %). Pump the sump down without short-cycling the motor.</p>
+<ul>
+<li><b>Start</b> pumping when the level reaches <b>70 % or more</b>. <b>Stop</b> when it falls to <b>30 % or less</b>. Anywhere in between, keep doing whatever the pump was doing. Keep this pump-down demand in the internal BOOL <code>Demand</code>.</li>
+<li><code>Pump_Run</code> = <code>Demand</code> AND <code>Overload_OK</code>. If the overload trips, the pump stops. When it resets, the pump starts again if the sump still needs pumping down.</li>
+<li>Add 1 to <code>Pump_Starts</code> each time <code>Pump_Run</code> turns on (once per start, not once per scan).</li>
+<li><code>High_Alarm</code> turns on at <b>90 % or more</b> and stays on until the level drops <b>below 85 %</b>.</li>
+</ul>`,
+  tags: [
+    { name: 'Level_Pct', type: 'REAL', dir: 'in', d: 'Sump level, 0–100 %' },
+    { name: 'Overload_OK', type: 'BOOL', dir: 'in', d: 'Motor overload healthy' },
+    { name: 'Pump_Run', type: 'BOOL', dir: 'out', d: 'Starter output' },
+    { name: 'Pump_Starts', type: 'DINT', dir: 'out', d: 'Starts since power-up' },
+    { name: 'High_Alarm', type: 'BOOL', dir: 'out', d: 'High level alarm' },
+    { name: 'Demand', type: 'BOOL', dir: 'int', d: 'Pump-down demand' },
+    { name: 'Run_Prev', type: 'BOOL', dir: 'int', d: 'Edge memory' }],
+  starter: `IF Level_Pct >= 70.0 THEN\n  Demand := 1;\nEND_IF;\n`,
+  hints: ['Use IF / ELSIF with no ELSE for Demand: set it at 70 % or more, clear it at 30 % or less, and leave it alone in between. That missing ELSE is the hysteresis.', 'Count on the rising edge: Pump_Run AND NOT Run_Prev, then copy Pump_Run into Run_Prev.'],
+  solution: `// pump-down demand with a 30-70 % band\nIF Level_Pct >= 70.0 THEN\n  Demand := 1;\nELSIF Level_Pct <= 30.0 THEN\n  Demand := 0;\nEND_IF;\n\nPump_Run := Demand AND Overload_OK;\n\nIF Pump_Run AND NOT Run_Prev THEN\n  Pump_Starts := Pump_Starts + 1;\nEND_IF;\nRun_Prev := Pump_Run;\n\n// high alarm with a 5 % deadband\nIF Level_Pct >= 90.0 THEN\n  High_Alarm := 1;\nELSIF Level_Pct < 85.0 THEN\n  High_Alarm := 0;\nEND_IF;\n`,
+  tests: [
+    { name: 'Fill, pump down, high alarm', steps: [[2, { Overload_OK: true, Level_Pct: 50.0 }], [3, { Level_Pct: 75.0 }], [3, { Level_Pct: 50.0 }], [3, { Level_Pct: 25.0 }], [3, { Level_Pct: 80.0 }], [3, { Level_Pct: 95.0 }], [3, { Level_Pct: 87.0 }], [3, { Level_Pct: 80.0 }]] },
+    { name: 'Overload trip, exact thresholds', hidden: true, steps: [[2, { Overload_OK: true, Level_Pct: 75.0 }], [3, { Overload_OK: false }], [3, { Overload_OK: true }], [3, { Level_Pct: 69.0 }], [3, { Level_Pct: 31.0 }], [3, { Level_Pct: 30.0 }], [3, { Level_Pct: 69.0 }], [3, { Level_Pct: 70.0 }], [3, { Level_Pct: 90.0 }], [3, { Level_Pct: 85.0 }], [3, { Level_Pct: 84.5 }], [3, { Overload_OK: false, Level_Pct: 20.0 }], [3, { Overload_OK: true }]] }]
+},
+{
+  id: 'encoder-rollover', title: 'Encoder rollover position tracking', diff: 'Hard', topics: ['Motion', 'Integer math', 'Edge detection'],
+  desc: `<p>A furnace car is driven along a rail and its position comes from an incremental encoder wired to a 16-bit high-speed counter. <code>Enc_Count</code> runs 0–65535 and wraps: moving forward, 65535 is followed by 0; moving back, 0 is followed by 65535. The car moves 40 counts per mm. Turn the raw count into a position that keeps counting past the wrap.</p>
+<ul>
+<li>Each scan, <code>Delta</code> = <code>Enc_Count</code> minus last scan's count, corrected for the wrap: if it is more than 32767, subtract 65536; if it is less than −32768, add 65536. Remember the count in <code>Last_Count</code> every scan.</li>
+<li>On the very first scan there is no last count yet. Take <code>Enc_Count</code> as the reference and count no movement (use the internal BOOL <code>Init_Done</code>).</li>
+<li>Add <code>Delta</code> to <code>Total_Counts</code>. <code>Position_mm</code> = <code>Total_Counts</code> / 40 as a REAL.</li>
+<li>The car can never move more than 4000 counts in one scan. If <code>Delta</code> is above 4000 or below −4000, latch <code>Enc_Fault</code> and do not add that Delta. While <code>Enc_Fault</code> is on, <code>Total_Counts</code> holds (but <code>Last_Count</code> keeps updating).</li>
+<li>A <b>press</b> of <code>Home_PB</code> (rising edge) sets <code>Total_Counts</code> to 0 and clears <code>Enc_Fault</code>. It acts after this scan's Delta is added, so <code>Position_mm</code> reads 0.0 on that scan. Holding the button does not keep zeroing the position.</li>
+</ul>
+<p class="note">Example: the count goes from 65500 to 30. The raw difference is −65470, which is below −32768, so Delta = −65470 + 65536 = +66 counts (forward 1.65 mm).</p>`,
+  tags: [
+    { name: 'Enc_Count', type: 'DINT', dir: 'in', d: 'Raw counter, 0–65535' },
+    { name: 'Home_PB', type: 'BOOL', dir: 'in', d: 'Car is at the home mark' },
+    { name: 'Delta', type: 'DINT', dir: 'out', d: 'Counts moved this scan' },
+    { name: 'Total_Counts', type: 'DINT', dir: 'out', d: 'Counts from home' },
+    { name: 'Position_mm', type: 'REAL', dir: 'out', d: 'Total_Counts / 40' },
+    { name: 'Enc_Fault', type: 'BOOL', dir: 'out', d: 'Impossible jump seen' },
+    { name: 'Last_Count', type: 'DINT', dir: 'int', d: 'Count from last scan' },
+    { name: 'Init_Done', type: 'BOOL', dir: 'int', d: 'First scan done' },
+    { name: 'Home_Prev', type: 'BOOL', dir: 'int', d: 'Edge memory' }],
+  starter: `IF NOT Init_Done THEN\n  Last_Count := Enc_Count;\n  Init_Done := 1;\nEND_IF;\n\nDelta := Enc_Count - Last_Count;\n`,
+  hints: ['After the raw subtraction, two IFs fix the wrap: a jump of more than half the counter range (32768) is really a short move the other way across 0.', 'Check the fault limit after the wrap correction, not before. A forward move across the wrap looks like −65470 before it is corrected. Divide by 40.0, not 40, so the position keeps its fraction.'],
+  solution: `// first scan: take the current count as the reference\nIF NOT Init_Done THEN\n  Last_Count := Enc_Count;\n  Init_Done := 1;\nEND_IF;\n\n// change since last scan, corrected for the 16-bit wrap\nDelta := Enc_Count - Last_Count;\nIF Delta > 32767 THEN\n  Delta := Delta - 65536;\nELSIF Delta < -32768 THEN\n  Delta := Delta + 65536;\nEND_IF;\nLast_Count := Enc_Count;\n\n// a jump the car cannot make means a bad count\nIF Delta > 4000 OR Delta < -4000 THEN\n  Enc_Fault := 1;\nEND_IF;\nIF NOT Enc_Fault THEN\n  Total_Counts := Total_Counts + Delta;\nEND_IF;\n\n// home on the press, not while held\nIF Home_PB AND NOT Home_Prev THEN\n  Total_Counts := 0;\n  Enc_Fault := 0;\nEND_IF;\nHome_Prev := Home_PB;\n\nPosition_mm := Total_Counts / 40.0;\n`,
+  tests: [
+    { name: 'Forward across the wrap, then back', steps: [[1, { Enc_Count: 65000 }], [1, { Enc_Count: 65400 }], [1, { Enc_Count: 260 }], [1, { Enc_Count: 1060 }], [1, { Enc_Count: 60 }], [1, { Enc_Count: 65036 }], [1, { Home_PB: true }], [1, { Home_PB: false, Enc_Count: 65076 }]] },
+    { name: 'First scan, held home, bad jump, re-home', hidden: true, steps: [[1, { Enc_Count: 30000 }], [1, { Enc_Count: 30400 }], [1, { Home_PB: true, Enc_Count: 30800 }], [2, { Enc_Count: 31000 }], [1, { Enc_Count: 31200 }], [1, { Home_PB: false, Enc_Count: 32000 }], [1, { Enc_Count: 40000 }], [1, { Enc_Count: 40100 }], [1, { Home_PB: true, Enc_Count: 40200 }], [1, { Home_PB: false, Enc_Count: 39190 }], [1, { Enc_Count: 1 }], [1, { Enc_Count: 65535 }], [1, { Enc_Count: 65000 }]] }]
 }
 ];
 
