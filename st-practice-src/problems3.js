@@ -433,6 +433,113 @@ const NEW = [
   tests: [
     { name: 'Forward across the wrap, then back', steps: [[1, { Enc_Count: 65000 }], [1, { Enc_Count: 65400 }], [1, { Enc_Count: 260 }], [1, { Enc_Count: 1060 }], [1, { Enc_Count: 60 }], [1, { Enc_Count: 65036 }], [1, { Home_PB: true }], [1, { Home_PB: false, Enc_Count: 65076 }]] },
     { name: 'First scan, held home, bad jump, re-home', hidden: true, steps: [[1, { Enc_Count: 30000 }], [1, { Enc_Count: 30400 }], [1, { Home_PB: true, Enc_Count: 30800 }], [2, { Enc_Count: 31000 }], [1, { Enc_Count: 31200 }], [1, { Home_PB: false, Enc_Count: 32000 }], [1, { Enc_Count: 40000 }], [1, { Enc_Count: 40100 }], [1, { Home_PB: true, Enc_Count: 40200 }], [1, { Home_PB: false, Enc_Count: 39190 }], [1, { Enc_Count: 1 }], [1, { Enc_Count: 65535 }], [1, { Enc_Count: 65000 }]] }]
+},
+// ---------------- 2026-12-03 ----------------
+{
+  id: 'belt-slip-watchdog', title: 'Belt slip detection (zero-speed switch)', diff: 'Medium', topics: ['Conveyors', 'Timers', 'Edge detection', 'Interlocks'],
+  desc: `<p>A long incline conveyor has a proximity switch on its tail pulley. While the belt moves, a target on the pulley passes the switch, so <code>Speed_Prox</code> pulses on and off. If the drive runs but the belt slips or snaps, the pulses stop. Build the zero-speed trip.</p>
+<ul>
+<li><code>Motor_Out</code> = <code>Run_Cmd</code> AND NOT <code>Belt_Slip</code>.</li>
+<li>Watch the pulses with the TONR <code>Pulse_Tmr</code> (1.0 s). It times while <code>Motor_Out</code> is on and restarts from zero on every <b>rising edge</b> of <code>Speed_Prox</code>. The pulley can stop with the target right in front of the switch, so a <code>Speed_Prox</code> that stays on is <b>not</b> movement.</li>
+<li>Give the belt a <b>3.0 s</b> start-up grace with the TONR <code>Start_Tmr</code>, which times while <code>Motor_Out</code> is on. Once the grace is over, if <code>Pulse_Tmr</code> is done (no edge for 1.0 s), latch <code>Belt_Slip</code>. A belt that never moves at all trips when the grace runs out.</li>
+<li><code>Belt_Slip</code> stops the motor on the same scan it latches. <code>Reset_PB</code> clears it, but <b>only while <code>Run_Cmd</code> is off</b>, so a reset can never restart the belt by itself.</li>
+</ul>
+<p class="note">Scan time is 100 ms.</p>`,
+  tags: [
+    { name: 'Run_Cmd', type: 'BOOL', dir: 'in', d: 'Run request from the sequence' },
+    { name: 'Speed_Prox', type: 'BOOL', dir: 'in', d: 'Tail pulley prox, pulses while moving' },
+    { name: 'Reset_PB', type: 'BOOL', dir: 'in', d: 'Fault reset' },
+    { name: 'Motor_Out', type: 'BOOL', dir: 'out', d: 'Starter output' },
+    { name: 'Belt_Slip', type: 'BOOL', dir: 'out', d: 'Latched slip trip' },
+    { name: 'Start_Tmr', type: 'FBD_TIMER', dir: 'int', d: 'TONR, 3.0 s start-up grace' },
+    { name: 'Pulse_Tmr', type: 'FBD_TIMER', dir: 'int', d: 'TONR, 1.0 s pulse watchdog' },
+    { name: 'Pulse_Edge', type: 'BOOL', dir: 'int', d: 'One-scan pulse on each prox edge' },
+    { name: 'Prox_Prev', type: 'BOOL', dir: 'int', d: 'Edge memory' }],
+  starter: `Motor_Out := Run_Cmd AND NOT Belt_Slip;\n\nStart_Tmr.PRE := 3000;\nPulse_Tmr.PRE := 1000;\n`,
+  hints: ['Make a one-scan Pulse_Edge from Speed_Prox AND NOT Prox_Prev. Enable Pulse_Tmr with Motor_Out AND NOT Pulse_Edge: dropping the enable for one scan resets a TONR.', 'Trip on Start_Tmr.DN AND Pulse_Tmr.DN, then work out Motor_Out again after the trip and reset logic so the motor stops on the trip scan.'],
+  solution: `Motor_Out := Run_Cmd AND NOT Belt_Slip;\n\n// start-up grace\nStart_Tmr.PRE := 3000;\nStart_Tmr.TimerEnable := Motor_Out;\nTONR(Start_Tmr);\n\n// watchdog restarts on each rising edge of the prox\nPulse_Edge := Speed_Prox AND NOT Prox_Prev;\nProx_Prev := Speed_Prox;\nPulse_Tmr.PRE := 1000;\nPulse_Tmr.TimerEnable := Motor_Out AND NOT Pulse_Edge;\nTONR(Pulse_Tmr);\n\nIF Start_Tmr.DN AND Pulse_Tmr.DN THEN\n  Belt_Slip := 1;\nEND_IF;\n\n// reset only with the run request off\nIF Reset_PB AND NOT Run_Cmd THEN\n  Belt_Slip := 0;\nEND_IF;\n\nMotor_Out := Run_Cmd AND NOT Belt_Slip;\n`,
+  tests: (() => { const P = n => { const s = []; for (let k = 0; k < n; k++) s.push([3, { Speed_Prox: true }], [3, { Speed_Prox: false }]); return s; }; return [
+    { name: 'Run with pulses, belt stops, reset', dt: 100, steps: [[2, {}], [2, { Run_Cmd: true }], ...P(7), [10, {}], [4, { Reset_PB: true }], [4, { Run_Cmd: false }], [3, { Reset_PB: false }], [4, {}]] },
+    { name: 'Never moves, prox stuck on, reset while running', hidden: true, dt: 100, steps: [[2, {}], [20, { Run_Cmd: true }], [20, {}], [4, { Reset_PB: true }], [4, { Run_Cmd: false }], [2, { Reset_PB: false }], [2, { Run_Cmd: true }], ...P(6), [5, { Speed_Prox: true }], [15, {}], [4, { Run_Cmd: false, Reset_PB: true }], [3, { Reset_PB: false, Speed_Prox: false }]] }]; })()
+},
+{
+  id: 'vfd-bipolar-ramp', title: 'Bipolar VFD speed ramp (accel / decel)', diff: 'Hard', topics: ['Motion', 'Rate limiting', 'REAL math'],
+  desc: `<p>A reversing transfer car runs on a VFD that takes a speed reference from −60 to +60 Hz (negative = reverse). Build the ramp that turns the operator's setpoint into a smooth <code>Speed_Ref</code>, so the car never jerks or slams into reverse.</p>
+<ul>
+<li><b>Target:</b> <code>Speed_SP</code>, clamped to −60.0 … +60.0. When <code>Run</code> is off, the target is 0.0 (the car ramps to a stop).</li>
+<li>The routine runs in a <b>100 ms periodic task</b>, so each scan <code>Speed_Ref</code> may move toward the target by at most <code>rate / 10.0</code>. Never step past the target: land on it exactly.</li>
+<li><b>Which rate:</b> use <code>Accel_Rate</code> (Hz/s) when the speed's size is growing, which means moving up while <code>Speed_Ref</code> ≥ 0, or moving down while <code>Speed_Ref</code> ≤ 0. Otherwise the car is slowing, so use <code>Decel_Rate</code>.</li>
+<li><b>Through zero:</b> if a decel step would carry <code>Speed_Ref</code> across 0, stop it at exactly 0.0 for that scan. The next scan accelerates the other way.</li>
+<li><b>Quick stop:</b> while <code>Quick_Stop</code> is on, <code>Speed_Ref</code> = 0.0 straight away (the drive's own fast stop takes over).</li>
+<li><code>At_Speed</code> = <code>Run</code> AND NOT <code>Quick_Stop</code> AND <code>Speed_Ref</code> equals the target. <code>Zero_Speed</code> = <code>Speed_Ref</code> is 0.0.</li>
+</ul>
+<p class="note">Both rates are always positive. Example: Accel_Rate 10 and Decel_Rate 20 give steps of 1.0 Hz and 2.0 Hz per scan.</p>`,
+  tags: [
+    { name: 'Run', type: 'BOOL', dir: 'in', d: 'Run request' },
+    { name: 'Quick_Stop', type: 'BOOL', dir: 'in', d: 'Fast stop' },
+    { name: 'Speed_SP', type: 'REAL', dir: 'in', d: 'Operator setpoint, Hz' },
+    { name: 'Accel_Rate', type: 'REAL', dir: 'in', d: 'Hz per second' },
+    { name: 'Decel_Rate', type: 'REAL', dir: 'in', d: 'Hz per second' },
+    { name: 'Speed_Ref', type: 'REAL', dir: 'out', d: 'Reference to the VFD, Hz' },
+    { name: 'At_Speed', type: 'BOOL', dir: 'out', d: '' },
+    { name: 'Zero_Speed', type: 'BOOL', dir: 'out', d: '' },
+    { name: 'Target', type: 'REAL', dir: 'int', d: 'Clamped target' },
+    { name: 'Step', type: 'REAL', dir: 'int', d: 'Largest change this scan' },
+    { name: 'New_Ref', type: 'REAL', dir: 'int', d: 'Working value' }],
+  starter: `// clamp the setpoint (no LIMIT in Logix ST)\nTarget := Speed_SP;\nIF Target > 60.0 THEN\n  Target := 60.0;\nEND_IF;\n`,
+  hints: ['Handle "going up" and "going down" in separate branches. In the up branch, the rate is Accel_Rate if Speed_Ref >= 0.0, else Decel_Rate. The down branch is the mirror image.', 'Work in New_Ref and apply the limits in order: first the zero stop (Speed_Ref was negative and New_Ref went positive, or the reverse), then the target clamp. Only then copy New_Ref into Speed_Ref.'],
+  solution: `// clamped target
+Target := Speed_SP;
+IF Target > 60.0 THEN
+  Target := 60.0;
+ELSIF Target < -60.0 THEN
+  Target := -60.0;
+END_IF;
+IF NOT Run THEN
+  Target := 0.0;
+END_IF;
+
+IF Quick_Stop THEN
+  Speed_Ref := 0.0;
+ELSIF Target > Speed_Ref THEN
+  // moving up: speeding up forward, or slowing down in reverse
+  IF Speed_Ref >= 0.0 THEN
+    Step := Accel_Rate / 10.0;
+  ELSE
+    Step := Decel_Rate / 10.0;
+  END_IF;
+  New_Ref := Speed_Ref + Step;
+  IF Speed_Ref < 0.0 AND New_Ref > 0.0 THEN
+    New_Ref := 0.0;
+  END_IF;
+  IF New_Ref > Target THEN
+    New_Ref := Target;
+  END_IF;
+  Speed_Ref := New_Ref;
+ELSIF Target < Speed_Ref THEN
+  // moving down: speeding up in reverse, or slowing down forward
+  IF Speed_Ref <= 0.0 THEN
+    Step := Accel_Rate / 10.0;
+  ELSE
+    Step := Decel_Rate / 10.0;
+  END_IF;
+  New_Ref := Speed_Ref - Step;
+  IF Speed_Ref > 0.0 AND New_Ref < 0.0 THEN
+    New_Ref := 0.0;
+  END_IF;
+  IF New_Ref < Target THEN
+    New_Ref := Target;
+  END_IF;
+  Speed_Ref := New_Ref;
+END_IF;
+
+At_Speed := Run AND NOT Quick_Stop AND (Speed_Ref = Target);
+Zero_Speed := (Speed_Ref = 0.0);
+`,
+  tests: [
+    { name: 'Ramp up, step down, odd setpoint, stop', steps: [[2, { Accel_Rate: 10.0, Decel_Rate: 20.0, Speed_SP: 30.0 }], [10, { Run: true }], [25, {}], [3, { Speed_SP: 20.0 }], [10, {}], [3, { Speed_SP: 25.5 }], [5, {}], [5, { Run: false }], [10, {}]] },
+    { name: 'Reverse through zero, clamp, quick stop', hidden: true, steps: [[2, { Accel_Rate: 10.0, Decel_Rate: 20.0, Speed_SP: 30.0, Run: true }], [30, {}], [5, { Speed_SP: -30.0 }], [12, {}], [10, {}], [20, {}], [3, { Speed_SP: -80.0 }], [30, {}], [1, { Quick_Stop: true }], [3, { Quick_Stop: false }], [10, { Run: false }], [20, {}]] },
+    { name: 'Decel step that overshoots zero', hidden: true, steps: [[40, { Accel_Rate: 10.0, Decel_Rate: 25.0, Speed_SP: 31.0, Run: true }], [13, { Speed_SP: -10.0 }], [3, {}], [10, {}], [3, { Speed_SP: 10.0 }], [3, {}], [12, {}]] }]
 }
 ];
 

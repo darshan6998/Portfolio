@@ -1,5 +1,9 @@
 (function () {
 const LADDER = {
+'belt-slip-watchdog': {
+  sol: `XIC(Motor_Out) TON(Start_Tmr,3000,0);\nXIC(Speed_Prox) ONS(Prox_Prev) OTE(Pulse_Edge);\nXIC(Motor_Out) XIO(Pulse_Edge) TON(Pulse_Tmr,1000,0);\nXIC(Start_Tmr.DN) XIC(Pulse_Tmr.DN) OTL(Belt_Slip);\nXIC(Reset_PB) XIO(Run_Cmd) OTU(Belt_Slip);\nXIC(Run_Cmd) XIO(Belt_Slip) OTE(Motor_Out);`,
+  how: ['ONS turns each rising edge of the prox into a one-scan Pulse_Edge. An XIO of that bit in the watchdog rung makes the TON rung false for one scan, which resets it.', 'OTL latches the trip when both timers are done. The OTU rung has XIO(Run_Cmd) in series, so the reset only works with the run request off.', 'The motor rung comes last, after the trip and reset rungs, so the starter drops on the same scan the trip latches. The timer rungs read last scan\'s Motor_Out, which is one scan of lag and never shows at the checkpoints.']
+},
 'motor-seal-in': {
   sol: `BST XIC(Start_PB) NXB XIC(Motor_Run) BND XIO(Stop_PB) XIO(Overload_Trip) OTE(Motor_Run);`,
   how: ['The classic seal-in rung: Start in parallel with a contact of the motor\'s own output, so it holds itself on once started.', 'Stop and Overload are XIO contacts in series after the branch, so either one breaks the rung no matter what the branch is doing.']
