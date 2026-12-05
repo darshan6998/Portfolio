@@ -132,6 +132,10 @@ const LADDER = {
 'encoder-rollover': {
   sol: `XIO(Init_Done) BST MOV(Enc_Count,Last_Count) NXB OTL(Init_Done) BND;\nSUB(Enc_Count,Last_Count,Delta);\nGRT(Delta,32767) SUB(Delta,65536,Delta);\nLES(Delta,-32768) ADD(Delta,65536,Delta);\nMOV(Enc_Count,Last_Count);\nBST GRT(Delta,4000) NXB LES(Delta,-4000) BND OTL(Enc_Fault);\nXIO(Enc_Fault) ADD(Total_Counts,Delta,Total_Counts);\nXIC(Home_PB) XIO(Home_Prev) BST CLR(Total_Counts) NXB OTU(Enc_Fault) BND;\nXIC(Home_PB) OTE(Home_Prev);\nCPT(Position_mm,Total_Counts/40.0);`,
   how: ['Rung 0 runs once: with Init_Done still off it copies the count into Last_Count and latches Init_Done, so the first Delta is 0.', 'Rungs 1–4 take the difference, fix the wrap with a GRT/SUB and a LES/ADD (only one of them can be true), then store the count for next scan.', 'Rung 5 latches the fault on a jump bigger than 4000 either way (two compares in parallel make an OR). Rung 6 adds Delta only while not faulted, and it comes after rung 5 so a bad Delta is never added.', 'Rungs 7 and 8 home on the rising edge, clearing the total and the fault. Rung 9 is a CPT with 40.0 so the division is done in REAL.']
+},
+'ai-wire-break': {
+  sol: `BST LES(Raw_mA,3.6) NXB GRT(Raw_mA,21.0) BND OTE(Sig_Bad);\nXIO(Sig_Bad) CPT(Scaled,(Raw_mA-4.0)*12.5);\nLES(Scaled,0.0) MOV(0.0,Scaled);\nGRT(Scaled,200.0) MOV(200.0,Scaled);\nXIO(Sig_Bad) MOV(Scaled,Temp_PV);\nXIC(Sig_Bad) TON(Bad_Tmr,1000,0);\nXIO(Sig_Bad) TON(Good_Tmr,2000,0);\nXIC(Bad_Tmr.DN) OTL(Input_Fault);\nXIC(Good_Tmr.DN) OTU(Input_Fault);\nXIC(Input_Fault) ONS(Fault_Prev) ADD(Fault_Count,1,Fault_Count);`,
+  how: ['Rung 0 sets Sig_Bad from two compares in parallel (an OR). Rungs 1–4 scale with a CPT, clamp with LES/MOV and GRT/MOV, and copy into Temp_PV only while the signal is good, so a bad signal leaves Temp_PV alone.', 'Rungs 5 and 6 are two TONs on opposite conditions: XIC Sig_Bad times the fault delay, XIO Sig_Bad times the recovery. A TON resets as soon as its rung goes false.', 'Rungs 7 and 8 latch and unlatch Input_Fault from the two DN bits. Rung 9 counts faults with an ONS so each fault adds 1 once.']
 }
 };
 

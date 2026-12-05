@@ -540,6 +540,132 @@ Zero_Speed := (Speed_Ref = 0.0);
     { name: 'Ramp up, step down, odd setpoint, stop', steps: [[2, { Accel_Rate: 10.0, Decel_Rate: 20.0, Speed_SP: 30.0 }], [10, { Run: true }], [25, {}], [3, { Speed_SP: 20.0 }], [10, {}], [3, { Speed_SP: 25.5 }], [5, {}], [5, { Run: false }], [10, {}]] },
     { name: 'Reverse through zero, clamp, quick stop', hidden: true, steps: [[2, { Accel_Rate: 10.0, Decel_Rate: 20.0, Speed_SP: 30.0, Run: true }], [30, {}], [5, { Speed_SP: -30.0 }], [12, {}], [10, {}], [20, {}], [3, { Speed_SP: -80.0 }], [30, {}], [1, { Quick_Stop: true }], [3, { Quick_Stop: false }], [10, { Run: false }], [20, {}]] },
     { name: 'Decel step that overshoots zero', hidden: true, steps: [[40, { Accel_Rate: 10.0, Decel_Rate: 25.0, Speed_SP: 31.0, Run: true }], [13, { Speed_SP: -10.0 }], [3, {}], [10, {}], [3, { Speed_SP: 10.0 }], [3, {}], [12, {}]] }]
+},
+{
+  id: 'ai-wire-break', title: 'Analog input wire-break detection (NE43)', diff: 'Medium', topics: ['Analog scaling', 'Alarms', 'Timers'],
+  desc: `<p>A furnace zone thermocouple transmitter sends 4–20 mA for 0–200 °C. If the loop wire breaks the signal drops toward 0 mA, and a failed transmitter drives it above 21 mA (NAMUR NE43). Scale the signal, and stop a broken loop from feeding garbage to the control logic.</p>
+<ul>
+<li><b>Signal bad</b>: <code>Raw_mA</code> &lt; 3.6 or <code>Raw_mA</code> &gt; 21.0. Anything from 3.6 to 21.0 is good.</li>
+<li><b>While the signal is good</b>, <code>Temp_PV</code> = (<code>Raw_mA</code> − 4.0) × 12.5, clamped to 0.0 … 200.0. So 3.75 mA reads 0.0, not a negative temperature, and 20.5 mA reads 200.0.</li>
+<li><b>While the signal is bad</b>, <code>Temp_PV</code> holds its last good value, starting on the very first bad scan.</li>
+<li><code>Input_Fault</code> latches after the signal has been bad for <b>1.0 s</b> without a break (TONR <code>Bad_Tmr</code>), so a short glitch does not fault. It clears only after the signal has been good for <b>2.0 s</b> without a break (TONR <code>Good_Tmr</code>).</li>
+<li><code>Fault_Count</code> adds 1 each time <code>Input_Fault</code> turns on.</li>
+</ul>
+<p class="note">Scan time is 100 ms. Logix ST has no LIMIT: clamp with IF / ELSIF.</p>`,
+  tags: [
+    { name: 'Raw_mA', type: 'REAL', dir: 'in', d: 'Loop current, mA' },
+    { name: 'Temp_PV', type: 'REAL', dir: 'out', d: 'Scaled temperature, °C' },
+    { name: 'Input_Fault', type: 'BOOL', dir: 'out', d: 'Latched loop fault' },
+    { name: 'Fault_Count', type: 'DINT', dir: 'out', d: 'Number of faults' },
+    { name: 'Sig_Bad', type: 'BOOL', dir: 'int', d: 'Signal out of the NE43 band' },
+    { name: 'Scaled', type: 'REAL', dir: 'int', d: 'Working value' },
+    { name: 'Bad_Tmr', type: 'FBD_TIMER', dir: 'int', d: 'TONR, 1.0 s fault delay' },
+    { name: 'Good_Tmr', type: 'FBD_TIMER', dir: 'int', d: 'TONR, 2.0 s recovery delay' },
+    { name: 'Fault_Prev', type: 'BOOL', dir: 'int', d: 'Edge memory' }],
+  starter: `Sig_Bad := (Raw_mA < 3.6) OR (Raw_mA > 21.0);\n\nBad_Tmr.PRE := 1000;\nGood_Tmr.PRE := 2000;\n`,
+  hints: ['Only write Temp_PV inside IF NOT Sig_Bad. Doing nothing on a bad scan is what holds the last good value.', 'Use two timers: Bad_Tmr enabled by Sig_Bad sets the fault, Good_Tmr enabled by NOT Sig_Bad clears it. Each resets the moment its condition breaks.'],
+  solution: `Sig_Bad := (Raw_mA < 3.6) OR (Raw_mA > 21.0);
+
+// scale and clamp, only from a good signal
+IF NOT Sig_Bad THEN
+  Scaled := (Raw_mA - 4.0) * 12.5;
+  IF Scaled < 0.0 THEN
+    Scaled := 0.0;
+  ELSIF Scaled > 200.0 THEN
+    Scaled := 200.0;
+  END_IF;
+  Temp_PV := Scaled;
+END_IF;
+
+// fault after 1 s bad, clear after 2 s good
+Bad_Tmr.PRE := 1000;
+Bad_Tmr.TimerEnable := Sig_Bad;
+TONR(Bad_Tmr);
+Good_Tmr.PRE := 2000;
+Good_Tmr.TimerEnable := NOT Sig_Bad;
+TONR(Good_Tmr);
+
+IF Bad_Tmr.DN THEN
+  Input_Fault := 1;
+END_IF;
+IF Good_Tmr.DN THEN
+  Input_Fault := 0;
+END_IF;
+
+// count faults on the rising edge
+IF Input_Fault AND NOT Fault_Prev THEN
+  Fault_Count := Fault_Count + 1;
+END_IF;
+Fault_Prev := Input_Fault;
+`,
+  tests: [
+    { name: 'Scale, short glitch, wire break, recovery', dt: 100, steps: [[3, { Raw_mA: 12.0 }], [5, { Raw_mA: 8.0 }], [4, { Raw_mA: 2.0 }], [5, { Raw_mA: 16.0 }], [20, { Raw_mA: 0.0 }], [8, { Raw_mA: 12.0 }], [20, {}]] },
+    { name: 'Clamp band, over-range, bad blip during recovery', hidden: true, dt: 100, steps: [[3, { Raw_mA: 3.75 }], [3, { Raw_mA: 20.5 }], [15, { Raw_mA: 22.0 }], [6, { Raw_mA: 10.0 }], [6, { Raw_mA: 25.0 }], [16, { Raw_mA: 10.0 }], [10, {}], [15, { Raw_mA: 1.0 }], [5, {}]] }]
+},
+{
+  id: 'tc-median-select', title: 'Zone temperature from the median of good thermocouples', diff: 'Hard', topics: ['Arrays', 'Sorting', 'Signal selection'],
+  desc: `<p>A large heat-treat furnace zone has 5 thermocouples, <code>TC[0..4]</code> (°C). One reading can drift or fail, so the control temperature is the <b>median</b> of the good readings, which ignores a single bad value that an average would follow.</p>
+<ul>
+<li>A reading is <b>good</b> if 0.0 ≤ <code>TC[i]</code> ≤ 1300.0. An open thermocouple reads 9999 and a reversed one reads negative, so both are thrown out. <code>Good_Count</code> is the number of good readings.</li>
+<li><b>2 or more good:</b> <code>Zone_Temp</code> = median of the good readings. With an odd count it is the middle value once sorted. With an even count it is the average of the two middle values. <code>Spread</code> = largest good reading − smallest good reading. <code>Zone_Fault</code> = FALSE.</li>
+<li><b>Fewer than 2 good:</b> <code>Zone_Fault</code> = TRUE, <code>Zone_Temp</code> holds its last value, and <code>Spread</code> = 0.0.</li>
+<li><code>Spread_Alarm</code> = <code>Spread</code> &gt; 25.0, so maintenance hears about a drifting thermocouple even though the median hides it.</li>
+</ul>
+<p class="note">Every scan starts fresh from the current <code>TC</code> values. Copy the good readings into <code>Work</code> and sort only the first <code>Good_Count</code> entries. Keep integer division exact: for an odd count the middle index is (N − 1) / 2, for an even count the two middle indexes are N / 2 − 1 and N / 2.</p>`,
+  tags: [
+    { name: 'TC', type: 'REAL', dim: 5, dir: 'in', d: 'ARRAY[0..4] OF REAL, °C' },
+    { name: 'Zone_Temp', type: 'REAL', dir: 'out', d: 'Median of good readings' },
+    { name: 'Good_Count', type: 'DINT', dir: 'out', d: 'Readings in range' },
+    { name: 'Spread', type: 'REAL', dir: 'out', d: 'Max − min of good readings' },
+    { name: 'Spread_Alarm', type: 'BOOL', dir: 'out', d: 'Spread over 25 °C' },
+    { name: 'Zone_Fault', type: 'BOOL', dir: 'out', d: 'Fewer than 2 good readings' },
+    { name: 'Work', type: 'REAL', dim: 5, dir: 'int', d: 'ARRAY[0..4] OF REAL, good readings' },
+    { name: 'N', type: 'DINT', dir: 'int', d: 'Good reading count' },
+    { name: 'i', type: 'DINT', dir: 'int', d: 'Loop index' },
+    { name: 'j', type: 'DINT', dir: 'int', d: 'Loop index' },
+    { name: 'Tmp', type: 'REAL', dir: 'int', d: 'Swap temp' }],
+  starter: `// gather the good readings\nN := 0;\nFOR i := 0 TO 4 DO\n  \nEND_FOR;\n`,
+  hints: ['Inside the gather loop, when TC[i] is good write it to Work[N] and then add 1 to N. That packs the good readings at the front of Work.', 'Bubble sort Work[0..N−1] with FOR i := 0 TO N − 2 and FOR j := 0 TO N − 2 − i. A FOR whose end is below its start runs zero times, so N of 0 or 1 is safe. Once sorted, Spread is Work[N − 1] − Work[0].'],
+  solution: `// gather the good readings at the front of Work
+N := 0;
+FOR i := 0 TO 4 DO
+  IF TC[i] >= 0.0 AND TC[i] <= 1300.0 THEN
+    Work[N] := TC[i];
+    N := N + 1;
+  END_IF;
+END_FOR;
+Good_Count := N;
+
+// bubble sort Work[0..N-1] ascending
+FOR i := 0 TO N - 2 DO
+  FOR j := 0 TO N - 2 - i DO
+    IF Work[j] > Work[j + 1] THEN
+      Tmp := Work[j];
+      Work[j] := Work[j + 1];
+      Work[j + 1] := Tmp;
+    END_IF;
+  END_FOR;
+END_FOR;
+
+IF N >= 2 THEN
+  IF (N MOD 2) = 1 THEN
+    Zone_Temp := Work[(N - 1) / 2];
+  ELSE
+    Zone_Temp := (Work[N / 2 - 1] + Work[N / 2]) / 2.0;
+  END_IF;
+  Spread := Work[N - 1] - Work[0];
+  Zone_Fault := 0;
+ELSE
+  // not enough to trust: hold Zone_Temp
+  Spread := 0.0;
+  Zone_Fault := 1;
+END_IF;
+
+Spread_Alarm := Spread > 25.0;
+`,
+  tests: [
+    { name: 'All good, one open TC, one drifting low', steps: [[1, { TC: [850, 852, 848, 855, 849] }], [1, { TC: [850, 852, 9999, 855, 849] }], [1, { TC: [850, 600, 851, 852, 849] }]] },
+    { name: 'Reversed TC, even count, loss of TCs, range edges', hidden: true, steps: [[1, { TC: [-20, 900.5, 9999, 910, 905] }], [1, { TC: [-20, 900.5, 9999, 910, 9999] }], [1, { TC: [-20, 9999, 9999, 910, 9999] }], [2, { TC: [9999, 9999, 9999, 9999, 9999] }], [1, { TC: [1300, 0, 1300.5, 1290, 10] }], [1, { TC: [700, 1290, 690, 9999, 680] }]] }]
 }
 ];
 
