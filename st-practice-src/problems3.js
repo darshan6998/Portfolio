@@ -1,4 +1,6 @@
 (function () {
+// Gray code with the data-valid bit (15) set, for the encoder tests
+const g = (n) => 32768 | (n ^ (n >> 1));
 const NEW = [
 // ---------------- 2026-11-26 ----------------
 {
@@ -666,7 +668,110 @@ Spread_Alarm := Spread > 25.0;
   tests: [
     { name: 'All good, one open TC, one drifting low', steps: [[1, { TC: [850, 852, 848, 855, 849] }], [1, { TC: [850, 852, 9999, 855, 849] }], [1, { TC: [850, 600, 851, 852, 849] }]] },
     { name: 'Reversed TC, even count, loss of TCs, range edges', hidden: true, steps: [[1, { TC: [-20, 900.5, 9999, 910, 905] }], [1, { TC: [-20, 900.5, 9999, 910, 9999] }], [1, { TC: [-20, 9999, 9999, 910, 9999] }], [2, { TC: [9999, 9999, 9999, 9999, 9999] }], [1, { TC: [1300, 0, 1300.5, 1290, 10] }], [1, { TC: [700, 1290, 690, 9999, 680] }]] }]
+},
+// ---------------- 2026-12-05 ----------------
+{
+  id: 'conveyor-prestart-horn', title: 'Conveyor pre-start warning horn', diff: 'Easy', topics: ['Timers', 'Interlocks', 'Edge detection'],
+  desc: `<p>Before a long conveyor starts, anyone near it must be warned. Pressing start sounds a horn for <b>3 s</b>, and only then does the belt run.</p>
+<ul>
+<li>The line is <b>OK</b> when <code>EStop_OK</code> is TRUE and <code>Stop_PB</code> is not pressed.</li>
+<li>On the <b>rising edge</b> of <code>Start_PB</code>, with the line OK and the belt not already running, enter the warning: <code>Warning</code> = TRUE.</li>
+<li>While <code>Warning</code> is on, <code>Horn</code> is on. After 3 s of warning, turn <code>Warning</code> and the horn off and latch <code>Conveyor_Run</code> on.</li>
+<li>Whenever the line is not OK, cancel everything at once: <code>Warning</code>, <code>Horn</code> and <code>Conveyor_Run</code> all go FALSE. A start press while the line is not OK is ignored.</li>
+<li>Holding <code>Start_PB</code> down must never restart the belt by itself. Only a new press does.</li>
+</ul>
+<p class="note">Scan time is 100 ms. Time the warning with <code>Warn_Tmr</code> (TONR, preset 3000 ms).</p>`,
+  tags: [
+    { name: 'Start_PB', type: 'BOOL', dir: 'in', d: 'Start push button' },
+    { name: 'Stop_PB', type: 'BOOL', dir: 'in', d: 'TRUE while pressed' },
+    { name: 'EStop_OK', type: 'BOOL', dir: 'in', d: 'E-stop circuit healthy' },
+    { name: 'Horn', type: 'BOOL', dir: 'out', d: 'Warning horn' },
+    { name: 'Conveyor_Run', type: 'BOOL', dir: 'out', d: 'Belt starter' },
+    { name: 'Warning', type: 'BOOL', dir: 'int', d: 'Pre-start warning active' },
+    { name: 'Start_Edge', type: 'BOOL', dir: 'int', d: 'One-scan start pulse' },
+    { name: 'Start_Prev', type: 'BOOL', dir: 'int', d: 'Edge memory' },
+    { name: 'Warn_Tmr', type: 'FBD_TIMER', dir: 'int', d: 'TONR, 3 s warning' }],
+  starter: `Start_Edge := Start_PB AND NOT Start_Prev;\nStart_Prev := Start_PB;\n\nWarn_Tmr.PRE := 3000;\n`,
+  hints: ['Check the line first: IF NOT (EStop_OK AND NOT Stop_PB) clear Warning and Conveyor_Run, ELSIF Start_Edge AND NOT Conveyor_Run set Warning.', 'Enable Warn_Tmr with Warning. When its DN bit comes on, clear Warning and set Conveyor_Run. Clearing Warning drops the timer enable, which resets the TONR for next time.'],
+  solution: `// one-scan pulse on each new press
+Start_Edge := Start_PB AND NOT Start_Prev;
+Start_Prev := Start_PB;
+
+// stop / e-stop cancel everything; a new press starts the warning
+IF NOT EStop_OK OR Stop_PB THEN
+  Warning := 0;
+  Conveyor_Run := 0;
+ELSIF Start_Edge AND NOT Conveyor_Run THEN
+  Warning := 1;
+END_IF;
+
+// 3 s of horn, then run
+Warn_Tmr.PRE := 3000;
+Warn_Tmr.TimerEnable := Warning;
+TONR(Warn_Tmr);
+IF Warn_Tmr.DN THEN
+  Warning := 0;
+  Conveyor_Run := 1;
+END_IF;
+
+Horn := Warning;
+`,
+  tests: [
+    { name: 'Press start, horn, belt runs, stop', dt: 100, steps: [[3, { EStop_OK: true }], [2, { Start_PB: true }], [10, { Start_PB: false }], [25, {}], [5, { Stop_PB: true }], [5, { Stop_PB: false }]] },
+    { name: 'Held start button, e-stop during warning, start with stop held', hidden: true, dt: 100, steps: [[3, { EStop_OK: true }], [40, { Start_PB: true }], [5, { Stop_PB: true }], [10, { Stop_PB: false }], [3, { Start_PB: false }], [10, { Start_PB: true }], [5, { EStop_OK: false }], [5, { EStop_OK: true }], [3, { Start_PB: false, Stop_PB: true }], [5, { Start_PB: true }], [5, { Stop_PB: false }], [3, { Start_PB: false }], [20, { Start_PB: true }], [15, {}]] }]
+},
+{
+  id: 'gray-encoder-decode', title: 'Absolute encoder Gray code decode', diff: 'Medium', topics: ['Bit manipulation', 'Motion', 'Loops'],
+  desc: `<p>A furnace door rotary actuator has a 12-bit single-turn absolute encoder wired to a parallel input card. Absolute encoders send <b>Gray code</b>, where only one bit changes between neighbouring positions, so a reading taken mid-change is never wildly wrong. The PLC must turn it back into a binary position.</p>
+<ul>
+<li><code>Enc_Word</code> bits 0–11 are the Gray code. Bit 15 is the encoder's <b>data valid</b> bit. Bits 12–14 are other status bits and must be ignored.</li>
+<li>Gray to binary: the top bit is the same, B11 = G11. Every lower bit is the binary bit above it XOR the Gray bit: B<sub>i</sub> = B<sub>i+1</sub> XOR G<sub>i</sub>, working down from bit 10 to bit 0.</li>
+<li><code>Position</code> = the binary value (0–4095). <code>Angle_Deg</code> = <code>Position</code> × 360 / 4096, as a REAL (so position 1 is 0.087890625°).</li>
+<li>When bit 15 is off: <code>Enc_Fault</code> = TRUE and <code>Position</code> and <code>Angle_Deg</code> hold their last good values. When it is on, <code>Enc_Fault</code> = FALSE.</li>
+<li><code>In_Window</code> is TRUE when the data is valid and <code>Position</code> is inside <code>Win_Lo</code>..<code>Win_Hi</code> (both inclusive). If <code>Win_Lo</code> &gt; <code>Win_Hi</code> the window crosses zero, e.g. 4000..100 means 4000–4095 or 0–100.</li>
+</ul>
+<p class="note">Indirect bit syntax works for reading and writing: <code>Bin.[i]</code>. Bitwise <code>AND</code> works on DINTs, and <code>16#0FFF</code> is a hex literal.</p>`,
+  tags: [
+    { name: 'Enc_Word', type: 'DINT', dir: 'in', d: 'Bits 0–11 Gray code, bit 15 data valid' },
+    { name: 'Win_Lo', type: 'DINT', dir: 'in', d: 'Window start, counts' },
+    { name: 'Win_Hi', type: 'DINT', dir: 'in', d: 'Window end, counts' },
+    { name: 'Position', type: 'DINT', dir: 'out', d: '0–4095 counts' },
+    { name: 'Angle_Deg', type: 'REAL', dir: 'out', d: 'Degrees' },
+    { name: 'Enc_Fault', type: 'BOOL', dir: 'out', d: 'Data valid bit off' },
+    { name: 'In_Window', type: 'BOOL', dir: 'out', d: 'Position inside window' },
+    { name: 'Gray', type: 'DINT', dir: 'int', d: 'Masked Gray code' },
+    { name: 'Bin', type: 'DINT', dir: 'int', d: 'Decoded binary' },
+    { name: 'Valid', type: 'BOOL', dir: 'int', d: 'Copy of bit 15' },
+    { name: 'i', type: 'DINT', dir: 'int', d: 'Loop index' }],
+  starter: `Valid := Enc_Word.[15];\nGray := Enc_Word AND 16#0FFF;\nBin := 0;\n`,
+  hints: ['Start from Bin := 0 so no status bits sneak in, set Bin.[11] := Gray.[11], then FOR i := 10 TO 0 BY -1 DO Bin.[i] := Bin.[i + 1] XOR Gray.[i]. The loop must go downward, because each bit needs the one above it already decoded.', 'Write 360.0 and 4096.0 as REALs, or the division is done in integers and the angle loses its fraction. For the window, use AND when Win_Lo ≤ Win_Hi and OR when the window crosses zero.'],
+  solution: `Valid := Enc_Word.[15];
+
+IF Valid THEN
+  // keep only the 12 Gray bits
+  Gray := Enc_Word AND 16#0FFF;
+  Bin := 0;
+  Bin.[11] := Gray.[11];
+  FOR i := 10 TO 0 BY -1 DO
+    Bin.[i] := Bin.[i + 1] XOR Gray.[i];
+  END_FOR;
+  Position := Bin;
+  Angle_Deg := Position * 360.0 / 4096.0;
+END_IF;
+Enc_Fault := NOT Valid;
+
+// window, which may cross zero
+IF Win_Lo <= Win_Hi THEN
+  In_Window := Valid AND Position >= Win_Lo AND Position <= Win_Hi;
+ELSE
+  In_Window := Valid AND (Position >= Win_Lo OR Position <= Win_Hi);
+END_IF;
+`,
+  tests: [
+    { name: 'Decode across the turn, plain window', steps: [[1, { Enc_Word: g(0), Win_Lo: 1000, Win_Hi: 1100 }], [1, { Enc_Word: g(1) }], [1, { Enc_Word: g(1024) }], [1, { Enc_Word: g(1050) }], [1, { Enc_Word: g(2048) }], [1, { Enc_Word: g(4095) }]] },
+    { name: 'Status bits set, data invalid holds, window across zero', hidden: true, steps: [[1, { Enc_Word: g(1000) | 8192, Win_Lo: 4000, Win_Hi: 100 }], [1, { Enc_Word: g(4000) | 4096 | 16384 }], [1, { Enc_Word: g(3) | 8192 }], [2, { Enc_Word: g(2500) & 4095 }], [1, { Enc_Word: g(100) }], [1, { Enc_Word: g(101) }], [1, { Enc_Word: g(3999) | 28672 }], [1, { Enc_Word: g(2731), Win_Lo: 2731, Win_Hi: 2731 }]] }]
 }
+
 ];
 
 PROBLEMS.push(...NEW);

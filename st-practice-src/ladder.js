@@ -1,5 +1,9 @@
 (function () {
 const LADDER = {
+'conveyor-prestart-horn': {
+  sol: `XIC(Start_PB) ONS(Start_Prev) OTE(Start_Edge);\nBST XIO(EStop_OK) NXB XIC(Stop_PB) BND BST OTU(Warning) NXB OTU(Conveyor_Run) BND;\nXIC(EStop_OK) XIO(Stop_PB) XIC(Start_Edge) XIO(Conveyor_Run) OTL(Warning);\nXIC(Warning) TON(Warn_Tmr,3000,0);\nXIC(Warn_Tmr.DN) BST OTU(Warning) NXB OTL(Conveyor_Run) BND;\nXIC(Warning) OTE(Horn);`,
+  how: ['Rung 0 turns each press into a one-scan Start_Edge with an ONS, so a held button only counts once.', 'Rung 1 is the cancel: XIO E-stop in parallel with XIC Stop (an OR) unlatches both Warning and the belt. Rung 2 latches Warning only with the line OK, a fresh press and the belt stopped.', 'Rung 3 times the warning with a TON, which resets whenever Warning drops. Rung 4 unlatches Warning and latches the belt on DN, and rung 5 sounds the horn from Warning.']
+},
 'belt-slip-watchdog': {
   sol: `XIC(Motor_Out) TON(Start_Tmr,3000,0);\nXIC(Speed_Prox) ONS(Prox_Prev) OTE(Pulse_Edge);\nXIC(Motor_Out) XIO(Pulse_Edge) TON(Pulse_Tmr,1000,0);\nXIC(Start_Tmr.DN) XIC(Pulse_Tmr.DN) OTL(Belt_Slip);\nXIC(Reset_PB) XIO(Run_Cmd) OTU(Belt_Slip);\nXIC(Run_Cmd) XIO(Belt_Slip) OTE(Motor_Out);`,
   how: ['ONS turns each rising edge of the prox into a one-scan Pulse_Edge. An XIO of that bit in the watchdog rung makes the TON rung false for one scan, which resets it.', 'OTL latches the trip when both timers are done. The OTU rung has XIO(Run_Cmd) in series, so the reset only works with the run request off.', 'The motor rung comes last, after the trip and reset rungs, so the starter drops on the same scan the trip latches. The timer rungs read last scan\'s Motor_Out, which is one scan of lag and never shows at the checkpoints.']
