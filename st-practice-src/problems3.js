@@ -770,6 +770,136 @@ END_IF;
   tests: [
     { name: 'Decode across the turn, plain window', steps: [[1, { Enc_Word: g(0), Win_Lo: 1000, Win_Hi: 1100 }], [1, { Enc_Word: g(1) }], [1, { Enc_Word: g(1024) }], [1, { Enc_Word: g(1050) }], [1, { Enc_Word: g(2048) }], [1, { Enc_Word: g(4095) }]] },
     { name: 'Status bits set, data invalid holds, window across zero', hidden: true, steps: [[1, { Enc_Word: g(1000) | 8192, Win_Lo: 4000, Win_Hi: 100 }], [1, { Enc_Word: g(4000) | 4096 | 16384 }], [1, { Enc_Word: g(3) | 8192 }], [2, { Enc_Word: g(2500) & 4095 }], [1, { Enc_Word: g(100) }], [1, { Enc_Word: g(101) }], [1, { Enc_Word: g(3999) | 28672 }], [1, { Enc_Word: g(2731), Win_Lo: 2731, Win_Hi: 2731 }]] }]
+},
+// ---------------- 2026-12-06 ----------------
+{
+  id: 'reversing-starter', title: 'Reversing starter with anti-plug delay', diff: 'Medium', topics: ['Interlocks', 'Timers', 'Motor control'],
+  desc: `<p>A transfer conveyor at a furnace exit can run forward or in reverse through a reversing starter. The two contactors must never both pull in, and the motor must never be <b>plugged</b> (switched straight into the other direction while it is still turning).</p>
+<ul>
+<li>The line is <b>OK</b> when <code>OL_OK</code> is TRUE and <code>Stop_PB</code> is not pressed. Whenever it is not OK, <code>Motor_Fwd</code> and <code>Motor_Rev</code> both go FALSE.</li>
+<li><code>Fwd_PB</code> starts the motor forward and it seals in. <code>Rev_PB</code> starts it in reverse and it seals in. A start is accepted only while the motor is stopped and not coasting.</li>
+<li>Pressing the other direction's button while the motor runs does nothing. You must stop first.</li>
+<li>Pressing <code>Fwd_PB</code> and <code>Rev_PB</code> together starts nothing.</li>
+<li>After the motor stops for any reason, it coasts for <b>3 s</b>. During that time <code>Coasting</code> is TRUE and every start is refused. If a button is still held when the coast ends, the motor starts in that direction.</li>
+<li>At power-up the motor is not coasting.</li>
+</ul>
+<p class="note">Scan time is 100 ms. Time the coast-down with <code>Coast_Tmr</code> (TOFR, preset 3000 ms).</p>`,
+  tags: [
+    { name: 'Fwd_PB', type: 'BOOL', dir: 'in', d: 'Forward push button' },
+    { name: 'Rev_PB', type: 'BOOL', dir: 'in', d: 'Reverse push button' },
+    { name: 'Stop_PB', type: 'BOOL', dir: 'in', d: 'TRUE while pressed' },
+    { name: 'OL_OK', type: 'BOOL', dir: 'in', d: 'Overload relay healthy' },
+    { name: 'Motor_Fwd', type: 'BOOL', dir: 'out', d: 'Forward contactor' },
+    { name: 'Motor_Rev', type: 'BOOL', dir: 'out', d: 'Reverse contactor' },
+    { name: 'Coasting', type: 'BOOL', dir: 'out', d: 'Wait lamp: stopped but still turning' },
+    { name: 'Coast_Tmr', type: 'FBD_TIMER', dir: 'int', d: 'TOFR, 3 s coast-down' }],
+  starter: `Coast_Tmr.PRE := 3000;\n\n// seal-in for forward\nMotor_Fwd := (Fwd_PB OR Motor_Fwd) AND OL_OK AND NOT Stop_PB;\n`,
+  hints: ['Each start branch needs the same guards: NOT the other button, NOT the other contactor, and NOT Coast_Tmr.DN. The seal-in branch (Motor_Fwd itself) skips them, then the whole thing is ANDed with OL_OK AND NOT Stop_PB.', 'Enable the TOFR with Motor_Fwd OR Motor_Rev. Its DN bit is on while the motor runs and stays on for 3 s after it stops, which is exactly the lockout. Coasting is DN AND NOT running.'],
+  solution: `// forward: start only when stopped, not coasting, and only one button
+Motor_Fwd := ((Fwd_PB AND NOT Rev_PB AND NOT Motor_Rev AND NOT Coast_Tmr.DN) OR Motor_Fwd)
+             AND OL_OK AND NOT Stop_PB;
+
+// reverse: same guards, mirrored
+Motor_Rev := ((Rev_PB AND NOT Fwd_PB AND NOT Motor_Fwd AND NOT Coast_Tmr.DN) OR Motor_Rev)
+             AND OL_OK AND NOT Stop_PB;
+
+// off-delay: DN stays on for 3 s after the motor stops
+Coast_Tmr.PRE := 3000;
+Coast_Tmr.TimerEnable := Motor_Fwd OR Motor_Rev;
+TOFR(Coast_Tmr);
+
+Coasting := Coast_Tmr.DN AND NOT Motor_Fwd AND NOT Motor_Rev;
+`,
+  tests: [
+    { name: 'Forward, reverse refused while running, stop, coast, reverse', dt: 100, steps: [[3, { OL_OK: true }], [2, { Fwd_PB: true }], [10, { Fwd_PB: false }], [4, { Rev_PB: true }], [6, { Rev_PB: false }], [3, { Stop_PB: true }], [6, { Stop_PB: false }], [4, { Rev_PB: true }], [6, { Rev_PB: false }], [30, {}], [4, { Rev_PB: true }], [10, { Rev_PB: false }]] },
+    { name: 'Both buttons, overload trip, button held through the coast', hidden: true, dt: 100, steps: [[3, { OL_OK: true }], [6, { Fwd_PB: true, Rev_PB: true }], [5, { Rev_PB: false }], [8, { Fwd_PB: false }], [5, { OL_OK: false }], [5, { OL_OK: true }], [5, { Fwd_PB: true }], [5, { Fwd_PB: false, Rev_PB: true }], [7, {}], [15, {}], [5, { Rev_PB: false }], [5, { Stop_PB: true, Fwd_PB: true }], [5, { Stop_PB: false }], [10, {}], [15, {}], [5, { Fwd_PB: false }]] }]
+},
+{
+  id: 'pump-runtime-equalize', title: 'Pump runtime equalization (3 pumps)', diff: 'Hard', topics: ['Arrays', 'Loops', 'Sequencing'],
+  desc: `<p>A booster station has three identical pumps. The pressure controller asks for a number of pumps, <code>Demand</code>, and the PLC decides which ones run so that wear is spread out by run hours.</p>
+<ul>
+<li>Treat <code>Demand</code> below 0 as 0 and above 3 as 3.</li>
+<li>A running pump that is not available (<code>Avail[i]</code> FALSE) stops at once.</li>
+<li>While fewer pumps run than demanded, start the <b>available, stopped</b> pump with the <b>lowest</b> <code>Hours</code>. Ties go to the lower index. If no pump can start, stop trying.</li>
+<li>While more pumps run than demanded, stop the <b>running</b> pump with the <b>highest</b> <code>Hours</code>. Ties go to the lower index.</li>
+<li>A pump that is running and still needed <b>keeps running</b>, even if another pump now has fewer hours. Never swap pumps on hours alone.</li>
+<li>All of this settles in one scan: a jump from 0 to 3 starts three pumps on the same scan.</li>
+<li><code>Running</code> = number of pumps running. <code>Short</code> = TRUE when <code>Running</code> is less than the (clamped) demand.</li>
+</ul>`,
+  tags: [
+    { name: 'Demand', type: 'DINT', dir: 'in', d: 'Pumps required' },
+    { name: 'Avail', type: 'BOOL', dim: 3, dir: 'in', d: 'ARRAY[0..2] OF BOOL, pump available' },
+    { name: 'Hours', type: 'DINT', dim: 3, dir: 'in', d: 'ARRAY[0..2] OF DINT, run hours' },
+    { name: 'Run', type: 'BOOL', dim: 3, dir: 'out', d: 'ARRAY[0..2] OF BOOL, run commands' },
+    { name: 'Running', type: 'DINT', dir: 'out', d: 'Pumps running' },
+    { name: 'Short', type: 'BOOL', dir: 'out', d: 'Demand not met' },
+    { name: 'D', type: 'DINT', dir: 'int', d: 'Clamped demand' },
+    { name: 'Count', type: 'DINT', dir: 'int', d: 'Running count while working' },
+    { name: 'Best', type: 'DINT', dir: 'int', d: 'Chosen pump, −1 = none' },
+    { name: 'i', type: 'DINT', dir: 'int', d: 'Loop index' },
+    { name: 'k', type: 'DINT', dir: 'int', d: 'Pass counter' }],
+  starter: `D := Demand;\n// clamp D to 0..3 (no LIMIT in Logix ST)\n\nCount := 0;\nFOR i := 0 TO 2 DO\n  \nEND_FOR;\n`,
+  hints: ['First pass: drop any Run[i] whose Avail[i] is FALSE, and count what is left. Then repeat at most 3 times: if Count &lt; D pick one pump to start, ELSIF Count &gt; D pick one to stop. Each pick is a FOR over 0..2 that remembers Best.', 'Start with Best := −1. In the search, take the first candidate when Best &lt; 0, and after that only replace it on a strict &lt; (or &gt; when stopping), so ties stay on the lower index. Only the start/stop passes change Run, so a running pump is never swapped just because its hours went up.'],
+  solution: `// clamp the demand
+D := Demand;
+IF D < 0 THEN
+  D := 0;
+ELSIF D > 3 THEN
+  D := 3;
+END_IF;
+
+// drop unavailable pumps and count the rest
+Count := 0;
+FOR i := 0 TO 2 DO
+  IF NOT Avail[i] THEN
+    Run[i] := 0;
+  END_IF;
+  IF Run[i] THEN
+    Count := Count + 1;
+  END_IF;
+END_FOR;
+
+// at most 3 changes per scan
+FOR k := 1 TO 3 DO
+  IF Count < D THEN
+    // start the available, stopped pump with the fewest hours
+    Best := -1;
+    FOR i := 0 TO 2 DO
+      IF Avail[i] AND NOT Run[i] THEN
+        IF Best < 0 THEN
+          Best := i;
+        ELSIF Hours[i] < Hours[Best] THEN
+          Best := i;
+        END_IF;
+      END_IF;
+    END_FOR;
+    IF Best >= 0 THEN
+      Run[Best] := 1;
+      Count := Count + 1;
+    END_IF;
+  ELSIF Count > D THEN
+    // stop the running pump with the most hours
+    Best := -1;
+    FOR i := 0 TO 2 DO
+      IF Run[i] THEN
+        IF Best < 0 THEN
+          Best := i;
+        ELSIF Hours[i] > Hours[Best] THEN
+          Best := i;
+        END_IF;
+      END_IF;
+    END_FOR;
+    Run[Best] := 0;
+    Count := Count - 1;
+  END_IF;
+END_FOR;
+
+Running := Count;
+Short := Count < D;
+`,
+  tests: [
+    { name: 'Stage up and down by hours', steps: [[1, { Avail: [true, true, true], Hours: [100, 50, 80], Demand: 0 }], [1, { Demand: 1 }], [1, { Demand: 2 }], [1, { Demand: 3 }], [1, { Demand: 2 }], [1, { Demand: 1 }], [1, { Demand: 0 }], [1, { Demand: 3 }]] },
+    { name: 'No swapping on hours, failover, short, ties, clamp', hidden: true, steps: [[1, { Avail: [true, true, true], Hours: [50, 100, 80], Demand: 1 }], [2, { Hours: [120, 100, 80] }], [1, { Avail: [false, true, true] }], [1, { Avail: [true, true, true] }], [1, { Demand: 3, Avail: [true, false, true] }], [1, { Avail: [false, false, false] }], [1, { Avail: [true, true, true], Hours: [60, 60, 60], Demand: 1 }], [1, { Demand: 2 }], [1, { Demand: 1 }], [1, { Demand: 7 }], [1, { Demand: -2 }]] }]
 }
 
 ];
