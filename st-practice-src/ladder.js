@@ -140,6 +140,10 @@ const LADDER = {
 'ai-wire-break': {
   sol: `BST LES(Raw_mA,3.6) NXB GRT(Raw_mA,21.0) BND OTE(Sig_Bad);\nXIO(Sig_Bad) CPT(Scaled,(Raw_mA-4.0)*12.5);\nLES(Scaled,0.0) MOV(0.0,Scaled);\nGRT(Scaled,200.0) MOV(200.0,Scaled);\nXIO(Sig_Bad) MOV(Scaled,Temp_PV);\nXIC(Sig_Bad) TON(Bad_Tmr,1000,0);\nXIO(Sig_Bad) TON(Good_Tmr,2000,0);\nXIC(Bad_Tmr.DN) OTL(Input_Fault);\nXIC(Good_Tmr.DN) OTU(Input_Fault);\nXIC(Input_Fault) ONS(Fault_Prev) ADD(Fault_Count,1,Fault_Count);`,
   how: ['Rung 0 sets Sig_Bad from two compares in parallel (an OR). Rungs 1–4 scale with a CPT, clamp with LES/MOV and GRT/MOV, and copy into Temp_PV only while the signal is good, so a bad signal leaves Temp_PV alone.', 'Rungs 5 and 6 are two TONs on opposite conditions: XIC Sig_Bad times the fault delay, XIO Sig_Bad times the recovery. A TON resets as soon as its rung goes false.', 'Rungs 7 and 8 latch and unlatch Input_Fault from the two DN bits. Rung 9 counts faults with an ONS so each fault adds 1 once.']
+},
+'reversing-starter': {
+  sol: `BST XIC(Fwd_PB) XIO(Rev_PB) XIO(Motor_Rev) XIO(Coast_Tmr.DN) NXB XIC(Motor_Fwd) BND XIC(OL_OK) XIO(Stop_PB) OTE(Motor_Fwd);\nBST XIC(Rev_PB) XIO(Fwd_PB) XIO(Motor_Fwd) XIO(Coast_Tmr.DN) NXB XIC(Motor_Rev) BND XIC(OL_OK) XIO(Stop_PB) OTE(Motor_Rev);\nBST XIC(Motor_Fwd) NXB XIC(Motor_Rev) BND TOF(Coast_Tmr,3000,0);\nXIC(Coast_Tmr.DN) XIO(Motor_Fwd) XIO(Motor_Rev) OTE(Coasting);`,
+  how: ['Rungs 0 and 1 are seal-in circuits. The start branch carries the guards: XIO of the other button, XIO of the other contactor (the electrical interlock) and XIO Coast_Tmr.DN. The seal-in branch is in parallel, and OL_OK and XIO Stop_PB sit in series after the branch so they can always drop the motor.', 'Rung 2 is a TOF fed by either contactor. Its DN bit is on while the motor runs and for 3 s after it stops, so it doubles as the anti-plug lockout.', 'Rung 3 lights the wait lamp: DN on with neither contactor pulled in means stopped but still turning.']
 }
 };
 
