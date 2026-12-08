@@ -144,6 +144,14 @@ const LADDER = {
 'reversing-starter': {
   sol: `BST XIC(Fwd_PB) XIO(Rev_PB) XIO(Motor_Rev) XIO(Coast_Tmr.DN) NXB XIC(Motor_Fwd) BND XIC(OL_OK) XIO(Stop_PB) OTE(Motor_Fwd);\nBST XIC(Rev_PB) XIO(Fwd_PB) XIO(Motor_Fwd) XIO(Coast_Tmr.DN) NXB XIC(Motor_Rev) BND XIC(OL_OK) XIO(Stop_PB) OTE(Motor_Rev);\nBST XIC(Motor_Fwd) NXB XIC(Motor_Rev) BND TOF(Coast_Tmr,3000,0);\nXIC(Coast_Tmr.DN) XIO(Motor_Fwd) XIO(Motor_Rev) OTE(Coasting);`,
   how: ['Rungs 0 and 1 are seal-in circuits. The start branch carries the guards: XIO of the other button, XIO of the other contactor (the electrical interlock) and XIO Coast_Tmr.DN. The seal-in branch is in parallel, and OL_OK and XIO Stop_PB sit in series after the branch so they can always drop the motor.', 'Rung 2 is a TOF fed by either contactor. Its DN bit is on while the motor runs and for 3 s after it stops, so it doubles as the anti-plug lockout.', 'Rung 3 lights the wait lamp: DN on with neither contactor pulled in means stopped but still turning.']
+},
+'valve-ao-output': {
+  sol: `MOV(CV_Pct,Cmd_Used);\nLES(CV_Pct,0.0) MOV(0.0,Cmd_Used);\nGRT(CV_Pct,100.0) MOV(100.0,Cmd_Used);\nBST LES(CV_Pct,0.0) NXB GRT(CV_Pct,100.0) BND OTE(Clamped);\nXIC(Interlock) MOV(0.0,Cmd_Used);\nXIO(Reverse_Act) CPT(Out_mA,4.0+Cmd_Used*16.0/100.0);\nXIC(Reverse_Act) CPT(Out_mA,20.0-Cmd_Used*16.0/100.0);`,
+  how: ['Rungs 0–2 clamp: a MOV of the raw value, then two compare rungs that overwrite it when it is out of range.', 'Rung 3 ORs the two out-of-range compares into Clamped. Rung 4 forces 0 % on the interlock, after the clamp, so it always wins.', 'Rungs 5 and 6 scale with a CPT each, picked by XIO and XIC of Reverse_Act, so exactly one writes Out_mA every scan.']
+},
+'compressor-anti-short-cycle': {
+  sol: `LEQ(Pressure_PSI,90.0) OTL(Demand);\nGEQ(Pressure_PSI,110.0) OTU(Demand);\nXIO(Comp_Run) TON(Off_Tmr,5000,0);\nXIC(Comp_Run) TON(Run_Tmr,4000,0);\nXIC(Comp_Run) XIO(Demand) XIC(Run_Tmr.DN) OTU(Comp_Run);\nXIC(Auto_Sel) XIO(Comp_Run) XIC(Demand) XIC(Off_Tmr.DN) BST OTL(Comp_Run) NXB ADD(Starts,1,Starts) BND;\nXIO(Auto_Sel) OTU(Comp_Run);\nXIC(Auto_Sel) XIC(Demand) XIO(Comp_Run) XIO(Off_Tmr.DN) OTE(Restart_Wait);`,
+  how: ['Rungs 0 and 1 are the pressure hysteresis: OTL Demand at 90 psi or less, OTU it at 110 psi or more, and between the two the latch holds.', 'Rungs 2 and 3 are two TONs on opposite contacts of Comp_Run. Each one resets the moment the compressor changes state, so Off_Tmr.DN means "off for 5 s" and Run_Tmr.DN means "running for 4 s".', 'Rung 4 stops on no demand once the run time is done. Rung 5 starts and counts in one output branch. A stop in rung 4 cannot be followed by a start in rung 5 in the same scan, because Off_Tmr was reset while the compressor was running.', 'Rung 6 drops the compressor whenever Auto is off, with no timer in the way. Rung 7 lights Restart_Wait.']
 }
 };
 

@@ -900,6 +900,61 @@ Short := Count < D;
   tests: [
     { name: 'Stage up and down by hours', steps: [[1, { Avail: [true, true, true], Hours: [100, 50, 80], Demand: 0 }], [1, { Demand: 1 }], [1, { Demand: 2 }], [1, { Demand: 3 }], [1, { Demand: 2 }], [1, { Demand: 1 }], [1, { Demand: 0 }], [1, { Demand: 3 }]] },
     { name: 'No swapping on hours, failover, short, ties, clamp', hidden: true, steps: [[1, { Avail: [true, true, true], Hours: [50, 100, 80], Demand: 1 }], [2, { Hours: [120, 100, 80] }], [1, { Avail: [false, true, true] }], [1, { Avail: [true, true, true] }], [1, { Demand: 3, Avail: [true, false, true] }], [1, { Avail: [false, false, false] }], [1, { Avail: [true, true, true], Hours: [60, 60, 60], Demand: 1 }], [1, { Demand: 2 }], [1, { Demand: 1 }], [1, { Demand: 7 }], [1, { Demand: -2 }]] }]
+},
+// ---------------- 2026-12-07 ----------------
+{
+  id: 'valve-ao-output', title: 'Control valve output: % to 4–20 mA', diff: 'Easy', topics: ['Analog scaling', 'Clamping', 'Interlocks'],
+  desc: `<p>A PID loop on a furnace gas train drives a control valve through an analog output card. Turn the PID output <code>CV_Pct</code> into the milliamp signal <code>Out_mA</code>.</p>
+<ul>
+<li>Clamp the command to 0–100 % first and show the result in <code>Cmd_Used</code>. The PID can wind past either end, so values like −5 or 130 do happen.</li>
+<li><code>Clamped</code> is TRUE whenever <code>CV_Pct</code> is below 0 or above 100.</li>
+<li>When <code>Interlock</code> is TRUE (for example a low-fire hold), force <code>Cmd_Used</code> to <b>0 %</b> (valve closed), whatever the PID asks for.</li>
+<li><b>Direct acting</b> (<code>Reverse_Act</code> FALSE): 0 % → 4.0 mA, 100 % → 20.0 mA.</li>
+<li><b>Reverse acting</b> (<code>Reverse_Act</code> TRUE, a fail-open valve): 0 % → 20.0 mA, 100 % → 4.0 mA.</li>
+</ul>
+<p class="note">Closed is always 0 % <i>command</i>. On a reverse-acting valve that is 20 mA, not 4 mA.</p>`,
+  tags: [
+    { name: 'CV_Pct', type: 'REAL', dir: 'in', d: 'PID output, %' },
+    { name: 'Reverse_Act', type: 'BOOL', dir: 'in', d: 'TRUE for a reverse-acting valve' },
+    { name: 'Interlock', type: 'BOOL', dir: 'in', d: 'Force the valve closed' },
+    { name: 'Cmd_Used', type: 'REAL', dir: 'out', d: 'Command after clamp and interlock, %' },
+    { name: 'Out_mA', type: 'REAL', dir: 'out', d: 'To the AO card' },
+    { name: 'Clamped', type: 'BOOL', dir: 'out', d: 'CV_Pct was out of range' }],
+  starter: `Cmd_Used := CV_Pct;\n\n// clamp, interlock, then scale\n`,
+  hints: ['Do it in order: clamp with IF/ELSIF (Logix ST has no LIMIT), then apply the interlock to the percent, then scale.', '16 mA of span over 100 %: direct is 4.0 + Cmd_Used × 16.0 / 100.0, reverse is 20.0 − the same amount.'],
+  solution: `Cmd_Used := CV_Pct;\nIF Cmd_Used < 0.0 THEN\n  Cmd_Used := 0.0;\nELSIF Cmd_Used > 100.0 THEN\n  Cmd_Used := 100.0;\nEND_IF;\nClamped := (CV_Pct < 0.0) OR (CV_Pct > 100.0);\n\nIF Interlock THEN\n  Cmd_Used := 0.0;\nEND_IF;\n\nIF Reverse_Act THEN\n  Out_mA := 20.0 - Cmd_Used * 16.0 / 100.0;\nELSE\n  Out_mA := 4.0 + Cmd_Used * 16.0 / 100.0;\nEND_IF;\n`,
+  tests: [
+    { name: 'Direct and reverse acting', steps: [[1, { CV_Pct: 0.0 }], [1, { CV_Pct: 25.0 }], [1, { CV_Pct: 50.0 }], [1, { CV_Pct: 100.0 }], [1, { Reverse_Act: true, CV_Pct: 25.0 }], [1, { CV_Pct: 75.0 }]] },
+    { name: 'Wound-up PID and interlock on a reverse valve', hidden: true, steps: [[1, { CV_Pct: 130.0 }], [1, { CV_Pct: -5.0 }], [1, { CV_Pct: 12.5 }], [1, { Interlock: true, CV_Pct: 60.0 }], [1, { Reverse_Act: true, CV_Pct: 130.0 }], [1, { Interlock: false }], [1, { CV_Pct: -20.0 }], [1, { CV_Pct: 37.5 }]] }]
+},
+{
+  id: 'compressor-anti-short-cycle', title: 'Air compressor with anti-short-cycle timers', diff: 'Medium', topics: ['Hysteresis', 'Timers', 'Interlocks'],
+  desc: `<p>A plant-air compressor runs on pressure. Frequent starts overheat the motor, so it needs a minimum run time and a minimum off time.</p>
+<ul>
+<li><b>Demand</b> (<code>Demand</code>) turns on when <code>Pressure_PSI</code> is <b>90.0 or less</b> and off when it is <b>110.0 or more</b>. In between it holds.</li>
+<li><b>Minimum off time 5 s:</b> once the compressor stops, for any reason, it may not start again until it has been off for 5 s. This also applies at power-up: the compressor is off when the controller starts, so the first start waits 5 s.</li>
+<li><b>Minimum run time 4 s:</b> once started, it keeps running for at least 4 s even if demand goes away.</li>
+<li><code>Auto_Sel</code> FALSE stops the compressor at once, even inside the minimum run time, and stops it from starting.</li>
+<li>Start: <code>Auto_Sel</code> AND <code>Demand</code> AND the off time is done. Stop: <code>Auto_Sel</code> FALSE, or no demand AND the run time is done.</li>
+<li><code>Restart_Wait</code> lights while the compressor is in auto with demand but is held off by the off timer.</li>
+<li><code>Starts</code> adds 1 for every start.</li>
+</ul>
+<p class="note">Scan time is 250 ms.</p>`,
+  tags: [
+    { name: 'Auto_Sel', type: 'BOOL', dir: 'in', d: 'Selector in Auto' },
+    { name: 'Pressure_PSI', type: 'REAL', dir: 'in', d: 'Receiver pressure' },
+    { name: 'Comp_Run', type: 'BOOL', dir: 'out', d: 'Starter output' },
+    { name: 'Demand', type: 'BOOL', dir: 'out', d: 'Pressure demand with hysteresis' },
+    { name: 'Restart_Wait', type: 'BOOL', dir: 'out', d: 'Held off by the off timer' },
+    { name: 'Starts', type: 'DINT', dir: 'out', d: 'Starts since power-up' },
+    { name: 'Off_Tmr', type: 'FBD_TIMER', dir: 'int', d: 'TONR, 5 s minimum off' },
+    { name: 'Run_Tmr', type: 'FBD_TIMER', dir: 'int', d: 'TONR, 4 s minimum run' }],
+  starter: `IF Pressure_PSI <= 90.0 THEN\n  Demand := 1;\nELSIF Pressure_PSI >= 110.0 THEN\n  Demand := 0;\nEND_IF;\n\nOff_Tmr.PRE := 5000;\nRun_Tmr.PRE := 4000;\n`,
+  hints: ['Two TONRs on opposite conditions: Off_Tmr times while NOT Comp_Run and Run_Tmr times while Comp_Run. Each resets the moment the compressor changes state.', 'Write the run logic as IF NOT Auto_Sel … ELSIF Comp_Run (check for a stop) … ELSIF (check for a start). Count the start in the same branch that sets Comp_Run.'],
+  solution: `IF Pressure_PSI <= 90.0 THEN\n  Demand := 1;\nELSIF Pressure_PSI >= 110.0 THEN\n  Demand := 0;\nEND_IF;\n\nOff_Tmr.PRE := 5000;\nOff_Tmr.TimerEnable := NOT Comp_Run;\nTONR(Off_Tmr);\n\nRun_Tmr.PRE := 4000;\nRun_Tmr.TimerEnable := Comp_Run;\nTONR(Run_Tmr);\n\nIF NOT Auto_Sel THEN\n  Comp_Run := 0;\nELSIF Comp_Run THEN\n  IF NOT Demand AND Run_Tmr.DN THEN\n    Comp_Run := 0;\n  END_IF;\nELSIF Demand AND Off_Tmr.DN THEN\n  Comp_Run := 1;\n  Starts := Starts + 1;\nEND_IF;\n\nRestart_Wait := Auto_Sel AND Demand AND NOT Comp_Run AND NOT Off_Tmr.DN;\n`,
+  tests: [
+    { name: 'Power-up wait, hysteresis, restart', dt: 250, steps: [[8, { Auto_Sel: true, Pressure_PSI: 80.0 }], [20, {}], [8, { Pressure_PSI: 100.0 }], [8, { Pressure_PSI: 112.0 }], [12, { Pressure_PSI: 100.0 }], [8, { Pressure_PSI: 88.0 }]] },
+    { name: 'Short-cycling pressure and Auto off', hidden: true, dt: 250, steps: [[26, { Auto_Sel: true, Pressure_PSI: 80.0 }], [4, { Pressure_PSI: 115.0 }], [12, {}], [4, { Pressure_PSI: 85.0 }], [18, {}], [4, { Auto_Sel: false }], [4, { Auto_Sel: true }], [24, {}]] }]
 }
 
 ];
