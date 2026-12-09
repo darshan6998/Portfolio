@@ -152,6 +152,10 @@ const LADDER = {
 'compressor-anti-short-cycle': {
   sol: `LEQ(Pressure_PSI,90.0) OTL(Demand);\nGEQ(Pressure_PSI,110.0) OTU(Demand);\nXIO(Comp_Run) TON(Off_Tmr,5000,0);\nXIC(Comp_Run) TON(Run_Tmr,4000,0);\nXIC(Comp_Run) XIO(Demand) XIC(Run_Tmr.DN) OTU(Comp_Run);\nXIC(Auto_Sel) XIO(Comp_Run) XIC(Demand) XIC(Off_Tmr.DN) BST OTL(Comp_Run) NXB ADD(Starts,1,Starts) BND;\nXIO(Auto_Sel) OTU(Comp_Run);\nXIC(Auto_Sel) XIC(Demand) XIO(Comp_Run) XIO(Off_Tmr.DN) OTE(Restart_Wait);`,
   how: ['Rungs 0 and 1 are the pressure hysteresis: OTL Demand at 90 psi or less, OTU it at 110 psi or more, and between the two the latch holds.', 'Rungs 2 and 3 are two TONs on opposite contacts of Comp_Run. Each one resets the moment the compressor changes state, so Off_Tmr.DN means "off for 5 s" and Run_Tmr.DN means "running for 4 s".', 'Rung 4 stops on no demand once the run time is done. Rung 5 starts and counts in one output branch. A stop in rung 4 cannot be followed by a start in rung 5 in the same scan, because Off_Tmr was reset while the compressor was running.', 'Rung 6 drops the compressor whenever Auto is off, with no timer in the way. Rung 7 lights Restart_Wait.']
+},
+'comm-heartbeat-watchdog': {
+  sol: `NEQ(Remote_HB,Last_HB) OTE(HB_Changed);\nMOV(Remote_HB,Last_HB);\nXIO(HB_Changed) TON(Stale_Tmr,2000,0);\nXIC(Stale_Tmr.DN) OTE(HB_Stale);\nXIC(HB_Stale) XIO(Comm_Fault) BST OTL(Comm_Fault) NXB ADD(Fault_Count,1,Fault_Count) BND;\nXIC(Reset_PB) XIO(HB_Stale) OTU(Comm_Fault);`,
+  how: ['Rung 0 uses NEQ, so any change in either direction sets HB_Changed. Rung 1 then copies the value into Last_HB for the next scan. The order matters: compare first, copy second.', 'Rung 2 times with XIO HB_Changed, so the TON resets on every change. Its DN bit drives HB_Stale in rung 3.', 'Rung 4 latches the fault and counts it in one output branch. XIO Comm_Fault makes it true for one scan only. Rung 5 unlatches on reset, but only while the heartbeat is healthy.']
 }
 };
 
