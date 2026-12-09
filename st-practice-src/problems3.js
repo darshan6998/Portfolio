@@ -955,7 +955,70 @@ Short := Count < D;
   tests: [
     { name: 'Power-up wait, hysteresis, restart', dt: 250, steps: [[8, { Auto_Sel: true, Pressure_PSI: 80.0 }], [20, {}], [8, { Pressure_PSI: 100.0 }], [8, { Pressure_PSI: 112.0 }], [12, { Pressure_PSI: 100.0 }], [8, { Pressure_PSI: 88.0 }]] },
     { name: 'Short-cycling pressure and Auto off', hidden: true, dt: 250, steps: [[26, { Auto_Sel: true, Pressure_PSI: 80.0 }], [4, { Pressure_PSI: 115.0 }], [12, {}], [4, { Pressure_PSI: 85.0 }], [18, {}], [4, { Auto_Sel: false }], [4, { Auto_Sel: true }], [24, {}]] }]
+},
+// ---------------- 2026-12-08 ----------------
+{
+  id: 'comm-heartbeat-watchdog', title: 'Comms heartbeat watchdog', diff: 'Medium', topics: ['Comms', 'Timers', 'Alarms'],
+  desc: `<p>A remote I/O PLC on a pump skid sends a heartbeat counter, <code>Remote_HB</code>, over EtherNet/IP. The remote PLC adds 1 to it about once a second. If the value stops changing, the data from that PLC is stale and the skid must be treated as lost.</p>
+<ul>
+<li><code>HB_Stale</code> is TRUE when <code>Remote_HB</code> has not changed for <b>2.0 s</b>. Any change counts, in either direction: the counter wraps from 32767 to −32768, and it goes back to 0 when the remote PLC restarts.</li>
+<li>The moment <code>HB_Stale</code> turns on, latch <code>Comm_Fault</code> and add 1 to <code>Fault_Count</code>. Count each fault <b>once</b>, not once per scan.</li>
+<li><code>Comm_Fault</code> stays on after the heartbeat comes back. <code>Reset_PB</code> clears it, but only while the heartbeat is healthy (<code>HB_Stale</code> FALSE). A reset while the data is still stale does nothing.</li>
+</ul>
+<p class="note">Remember the last value in <code>Last_HB</code> to see a change. Scan time is 200 ms.</p>`,
+  tags: [
+    { name: 'Remote_HB', type: 'DINT', dir: 'in', d: 'Heartbeat counter from the remote PLC' },
+    { name: 'Reset_PB', type: 'BOOL', dir: 'in', d: 'Fault reset' },
+    { name: 'HB_Stale', type: 'BOOL', dir: 'out', d: 'No change for 2 s (live, not latched)' },
+    { name: 'Comm_Fault', type: 'BOOL', dir: 'out', d: 'Latched comms fault' },
+    { name: 'Fault_Count', type: 'DINT', dir: 'out', d: 'Comms faults since power-up' },
+    { name: 'Last_HB', type: 'DINT', dir: 'int', d: 'Heartbeat value last scan' },
+    { name: 'HB_Changed', type: 'BOOL', dir: 'int', d: 'Heartbeat changed this scan' },
+    { name: 'Stale_Tmr', type: 'FBD_TIMER', dir: 'int', d: 'TONR, 2 s' }],
+  starter: `HB_Changed := Remote_HB <> Last_HB;\n\nStale_Tmr.PRE := 2000;\n`,
+  hints: ['Compare with <> (not >), then copy Remote_HB into Last_HB. A TONR enabled by NOT HB_Changed resets every time the counter moves, so its DN bit means "no change for 2 s".', 'Latch the fault with IF HB_Stale AND NOT Comm_Fault: that is true for exactly one scan, which is where the count goes.'],
+  solution: `HB_Changed := Remote_HB <> Last_HB;\nLast_HB := Remote_HB;\n\nStale_Tmr.PRE := 2000;\nStale_Tmr.TimerEnable := NOT HB_Changed;\nTONR(Stale_Tmr);\nHB_Stale := Stale_Tmr.DN;\n\nIF HB_Stale AND NOT Comm_Fault THEN\n  Comm_Fault := 1;\n  Fault_Count := Fault_Count + 1;\nEND_IF;\n\nIF Reset_PB AND NOT HB_Stale THEN\n  Comm_Fault := 0;\nEND_IF;\n`,
+  tests: [
+    { name: 'Healthy, lost, reset refused, then reset', dt: 200, steps: [[5, { Remote_HB: 1 }], [5, { Remote_HB: 2 }], [5, { Remote_HB: 3 }], [5, { Remote_HB: 4 }], [15, {}], [5, { Reset_PB: true }], [5, { Reset_PB: false, Remote_HB: 5 }], [5, { Remote_HB: 6 }], [4, { Remote_HB: 7, Reset_PB: true }], [4, { Remote_HB: 8, Reset_PB: false }]] },
+    { name: 'Wrap and restart to 0, short gap, one count per fault', hidden: true, dt: 200, steps: [[5, { Remote_HB: 32766 }], [8, { Remote_HB: 32767 }], [8, { Remote_HB: -32768 }], [8, { Remote_HB: 5 }], [8, { Remote_HB: 0 }], [8, { Remote_HB: 1 }], [20, {}], [5, { Remote_HB: 2, Reset_PB: true }], [5, { Remote_HB: 3, Reset_PB: false }], [15, {}], [5, { Remote_HB: 4 }]] }]
+},
+{
+  id: 'guaranteed-soak', title: 'Furnace guaranteed soak (all thermocouples in band)', diff: 'Hard', topics: ['Process', 'Arrays', 'Timers'],
+  desc: `<p>A heat-treat recipe calls for a 2-hour soak at temperature, but the soak only counts while <b>every</b> load thermocouple is inside the band around setpoint. This is a <i>guaranteed soak</i>: when any thermocouple drifts out, the soak clock pauses (it does not restart), and it carries on when they are all back in band.</p>
+<p>The furnace has four load thermocouples in <code>TC[0..3]</code>. For practice, the soak time <code>Soak_Time</code> is in seconds. The routine runs in a <b>100 ms periodic task</b>, so each scan is exactly 100 ms.</p>
+<ul>
+<li><code>Worst_Dev</code> is the largest |<code>TC[i]</code> − <code>Setpoint</code>| of the four, every scan.</li>
+<li><code>In_Band</code> is TRUE when every thermocouple is within <code>Setpoint</code> ± <code>Band</code>, edges included.</li>
+<li>A <b>rising edge</b> of <code>Start</code> begins a cycle: <code>Active</code> TRUE, <code>Soak_Done</code> FALSE, <code>Soak_ms</code> 0. Holding <code>Start</code> on does not restart the cycle. Handle <code>Start</code> first in the scan.</li>
+<li>Every scan that <code>Active</code> and <code>In_Band</code> are both TRUE, add 100 to <code>Soak_ms</code>. Out of band, <code>Soak_ms</code> holds.</li>
+<li>When <code>Soak_ms</code> reaches <code>Soak_Time</code> × 1000, clamp it there, set <code>Soak_Done</code> (it stays on until the next start) and turn <code>Active</code> off.</li>
+<li><code>Abort</code> turns <code>Active</code> off and leaves <code>Soak_ms</code> where it is. It wins over a start in the same scan.</li>
+<li><code>Holdback</code> is TRUE while the cycle is active, the soak has started (<code>Soak_ms</code> &gt; 0) and the load is out of band.</li>
+</ul>`,
+  tags: [
+    { name: 'TC', type: 'REAL', dim: 4, dir: 'in', d: 'ARRAY[0..3] OF REAL, load thermocouples, °F' },
+    { name: 'Setpoint', type: 'REAL', dir: 'in', d: 'Soak setpoint, °F' },
+    { name: 'Band', type: 'REAL', dir: 'in', d: 'Allowed deviation, ± °F' },
+    { name: 'Soak_Time', type: 'DINT', dir: 'in', d: 'Required soak, s' },
+    { name: 'Start', type: 'BOOL', dir: 'in', d: 'Cycle start (rising edge)' },
+    { name: 'Abort', type: 'BOOL', dir: 'in', d: 'Abort the cycle' },
+    { name: 'Active', type: 'BOOL', dir: 'out', d: 'Cycle running' },
+    { name: 'In_Band', type: 'BOOL', dir: 'out', d: 'All four TCs in band' },
+    { name: 'Holdback', type: 'BOOL', dir: 'out', d: 'Soak paused, load out of band' },
+    { name: 'Soak_Done', type: 'BOOL', dir: 'out', d: 'Soak complete' },
+    { name: 'Soak_ms', type: 'DINT', dir: 'out', d: 'Soak time accumulated, ms' },
+    { name: 'Worst_Dev', type: 'REAL', dir: 'out', d: 'Largest deviation from setpoint, °F' },
+    { name: 'Start_Prev', type: 'BOOL', dir: 'int', d: 'Start last scan' },
+    { name: 'Dev', type: 'REAL', dir: 'int', d: 'Scratch' },
+    { name: 'i', type: 'DINT', dir: 'int', d: 'Loop index' }],
+  starter: `IF Start AND NOT Start_Prev THEN\n  // new cycle\nEND_IF;\nStart_Prev := Start;\n\nFOR i := 0 TO 3 DO\n  // deviation of TC[i]\nEND_FOR;\n`,
+  hints: ['Before the loop set In_Band := 1 and Worst_Dev := 0.0. In the loop take the absolute deviation (IF Dev < 0.0 THEN Dev := -Dev), keep the largest, and clear In_Band if Dev > Band. The loop must cover all four: 0 TO 3.', 'Only add time inside IF Active AND In_Band. Never write Soak_ms := 0 when the load leaves the band. That is the whole point of a guaranteed soak: it pauses, it does not restart.'],
+  solution: `IF Start AND NOT Start_Prev THEN\n  Active := 1;\n  Soak_Done := 0;\n  Soak_ms := 0;\nEND_IF;\nStart_Prev := Start;\nIF Abort THEN\n  Active := 0;\nEND_IF;\n\nIn_Band := 1;\nWorst_Dev := 0.0;\nFOR i := 0 TO 3 DO\n  Dev := TC[i] - Setpoint;\n  IF Dev < 0.0 THEN\n    Dev := -Dev;\n  END_IF;\n  IF Dev > Worst_Dev THEN\n    Worst_Dev := Dev;\n  END_IF;\n  IF Dev > Band THEN\n    In_Band := 0;\n  END_IF;\nEND_FOR;\n\nIF Active AND In_Band THEN\n  Soak_ms := Soak_ms + 100;\nEND_IF;\nIF Active AND (Soak_ms >= Soak_Time * 1000) THEN\n  Soak_ms := Soak_Time * 1000;\n  Soak_Done := 1;\n  Active := 0;\nEND_IF;\n\nHoldback := Active AND NOT In_Band AND (Soak_ms > 0);\n`,
+  tests: [
+    { name: 'Heat up, soak, done', dt: 100, steps: [[3, { Setpoint: 1000.0, Band: 10.0, Soak_Time: 2, TC: [900.0, 910.0, 905.0, 920.0] }], [2, { Start: true }], [3, { Start: false }], [5, { TC: [995.0, 1000.0, 1005.0, 998.0] }], [10, {}], [10, {}]] },
+    { name: 'Pause not restart, band edges, TC[3], held Start, abort', hidden: true, dt: 100, steps: [[2, { Setpoint: 1000.0, Band: 10.0, Soak_Time: 2, TC: [980.0, 980.0, 980.0, 980.0], Start: true }], [5, { TC: [990.0, 1010.0, 1000.0, 1000.0] }], [4, { TC: [990.0, 1010.0, 1000.0, 989.5] }], [5, { TC: [1000.0, 1000.0, 1000.0, 1000.0] }], [3, { Abort: true }], [2, { Abort: false, Start: false }], [2, { Start: true, TC: [1011.0, 1000.0, 1000.0, 1000.0] }], [25, { TC: [1000.0, 1000.0, 1000.0, 1000.0] }], [5, { TC: [900.0, 1000.0, 1000.0, 1000.0] }]] }]
 }
+
 
 ];
 
