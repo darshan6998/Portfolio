@@ -1017,9 +1017,73 @@ Short := Count < D;
   tests: [
     { name: 'Heat up, soak, done', dt: 100, steps: [[3, { Setpoint: 1000.0, Band: 10.0, Soak_Time: 2, TC: [900.0, 910.0, 905.0, 920.0] }], [2, { Start: true }], [3, { Start: false }], [5, { TC: [995.0, 1000.0, 1005.0, 998.0] }], [10, {}], [10, {}]] },
     { name: 'Pause not restart, band edges, TC[3], held Start, abort', hidden: true, dt: 100, steps: [[2, { Setpoint: 1000.0, Band: 10.0, Soak_Time: 2, TC: [980.0, 980.0, 980.0, 980.0], Start: true }], [5, { TC: [990.0, 1010.0, 1000.0, 1000.0] }], [4, { TC: [990.0, 1010.0, 1000.0, 989.5] }], [5, { TC: [1000.0, 1000.0, 1000.0, 1000.0] }], [3, { Abort: true }], [2, { Abort: false, Start: false }], [2, { Start: true, TC: [1011.0, 1000.0, 1000.0, 1000.0] }], [25, { TC: [1000.0, 1000.0, 1000.0, 1000.0] }], [5, { TC: [900.0, 1000.0, 1000.0, 1000.0] }]] }]
+},
+// ---------------- 2026-12-09 ----------------
+{
+  id: 'split-range-output', title: 'Split-range heat / cool valves', diff: 'Easy', topics: ['Process control', 'Analog scaling', 'Clamping'],
+  desc: `<p>One temperature PID on a jacketed process skid drives two valves: cooling water on the low half of its output and steam on the high half. This is <b>split range</b>. Turn the PID output <code>CV_Pct</code> into the two valve positions.</p>
+<ul>
+<li><b>Cooling</b> (<code>Cool_Pct</code>): 100 % open at <code>CV_Pct</code> = 0, closing in a straight line to 0 % at 40.</li>
+<li><b>Heating</b> (<code>Heat_Pct</code>): 0 % at <code>CV_Pct</code> = 60, opening in a straight line to 100 % at 100.</li>
+<li>From <b>40 to 60</b>, edges included, both valves are closed and <code>In_Gap</code> is TRUE. The gap keeps the skid from heating and cooling at the same time.</li>
+<li>The PID can wind past either end (−10 or 120, say). Each valve position must always stay in 0–100 %.</li>
+<li>When <code>Enable</code> is FALSE, both valves are 0 % and <code>In_Gap</code> is FALSE.</li>
+</ul>`,
+  tags: [
+    { name: 'Enable', type: 'BOOL', dir: 'in', d: 'Temperature control on' },
+    { name: 'CV_Pct', type: 'REAL', dir: 'in', d: 'PID output, %' },
+    { name: 'Cool_Pct', type: 'REAL', dir: 'out', d: 'Cooling water valve, % open' },
+    { name: 'Heat_Pct', type: 'REAL', dir: 'out', d: 'Steam valve, % open' },
+    { name: 'In_Gap', type: 'BOOL', dir: 'out', d: 'Enabled, both valves closed' }],
+  starter: `Cool_Pct := 0.0;\nHeat_Pct := 0.0;\n\n// open only the valve that CV_Pct calls for\n`,
+  hints: ['Start each scan with both valves at 0.0. Then only the IF branch that applies has to write a position, and the gap and the disabled case take care of themselves.', 'Each valve goes through its full 100 % over 40 % of CV, so the slope is 2.5. Cooling is (40.0 − CV_Pct) × 2.5. Clamp both at 100.0.'],
+  solution: `Cool_Pct := 0.0;\nHeat_Pct := 0.0;\n\nIF Enable THEN\n  IF CV_Pct < 40.0 THEN\n    Cool_Pct := (40.0 - CV_Pct) * 2.5;\n  ELSIF CV_Pct > 60.0 THEN\n    Heat_Pct := (CV_Pct - 60.0) * 2.5;\n  END_IF;\nEND_IF;\n\nIF Cool_Pct > 100.0 THEN\n  Cool_Pct := 100.0;\nEND_IF;\nIF Heat_Pct > 100.0 THEN\n  Heat_Pct := 100.0;\nEND_IF;\n\nIn_Gap := Enable AND (CV_Pct >= 40.0) AND (CV_Pct <= 60.0);\n`,
+  tests: [
+    { name: 'Sweep from full cooling to full heating', steps: [[1, { Enable: true, CV_Pct: 0.0 }], [1, { CV_Pct: 20.0 }], [1, { CV_Pct: 50.0 }], [1, { CV_Pct: 80.0 }], [1, { CV_Pct: 100.0 }]] },
+    { name: 'Wound-up PID, gap edges, disable while open', hidden: true, steps: [[1, { Enable: true, CV_Pct: -10.0 }], [1, { CV_Pct: 120.0 }], [1, { CV_Pct: 40.0 }], [1, { CV_Pct: 39.0 }], [1, { CV_Pct: 60.0 }], [1, { CV_Pct: 61.0 }], [1, { CV_Pct: 90.0 }], [1, { Enable: false }], [1, { CV_Pct: 50.0 }], [1, { CV_Pct: 10.0 }], [1, { Enable: true }], [1, { CV_Pct: 75.0 }]] }]
+},
+{
+  id: 'sorter-divert-queue', title: 'Divert long boxes by encoder position', diff: 'Hard', topics: ['Conveyors', 'Tracking', 'Arrays', 'Motion'],
+  desc: `<p>A photo-eye measures each box on a conveyor, and a pusher further downstream diverts the long ones. Several boxes can be between the eye and the pusher at once, so keep a <b>queue</b> of encoder positions where the pusher must fire.</p>
+<p><code>Enc</code> is the belt encoder count. It only goes up (or holds, when the belt stops). Do this every scan, in this order:</p>
+<ol>
+<li><b>Reset:</b> while <code>Reset_PB</code> is on, clear <code>Queue_Full</code>. It clears nothing else.</li>
+<li><b>Front of a box:</b> when <code>Eye</code> goes from FALSE to TRUE, remember the encoder count.</li>
+<li><b>Back of a box:</b> when <code>Eye</code> goes from TRUE to FALSE, set <code>Box_Len</code> to the counts since the front. It holds until the next box.</li>
+<li><b>Queue it:</b> if that <code>Box_Len</code> is <code>Long_Min</code> or more, the target is the current <code>Enc</code> + <code>Divert_Dist</code>. Add it to the queue and add 1 to <code>Pending</code>. If 8 are already pending, throw the new target away and latch <code>Queue_Full</code> instead.</li>
+<li><b>Fire:</b> if anything is pending and <code>Enc</code> has <b>reached or passed</b> the oldest target, turn <code>Divert</code> on for this scan, remove that target (<code>Pending</code> goes down by 1) and add 1 to <code>Diverted</code>. Remove at most one target per scan. Otherwise <code>Divert</code> is FALSE.</li>
+</ol>
+<p class="note">The belt can move many counts in one scan. Once boxes are in the queue they come out oldest first, and the line runs all day, so the queue slots must be reused. <code>Queue</code> is yours to lay out as you like.</p>`,
+  tags: [
+    { name: 'Eye', type: 'BOOL', dir: 'in', d: 'Photo-eye, TRUE while a box blocks it' },
+    { name: 'Enc', type: 'DINT', dir: 'in', d: 'Belt encoder count' },
+    { name: 'Long_Min', type: 'DINT', dir: 'in', d: 'Shortest box to divert, counts' },
+    { name: 'Divert_Dist', type: 'DINT', dir: 'in', d: 'Eye to pusher, counts (always above 0)' },
+    { name: 'Reset_PB', type: 'BOOL', dir: 'in', d: 'Clears Queue_Full' },
+    { name: 'Box_Len', type: 'DINT', dir: 'out', d: 'Length of the last box, counts' },
+    { name: 'Pending', type: 'DINT', dir: 'out', d: 'Boxes waiting to be diverted' },
+    { name: 'Divert', type: 'BOOL', dir: 'out', d: 'Fire the pusher (one scan)' },
+    { name: 'Diverted', type: 'DINT', dir: 'out', d: 'Boxes diverted' },
+    { name: 'Queue_Full', type: 'BOOL', dir: 'out', d: 'A long box was missed' },
+    { name: 'Queue', type: 'DINT', dim: 8, dir: 'int', d: 'ARRAY[0..7] OF DINT, target positions' },
+    { name: 'Head', type: 'DINT', dir: 'int', d: 'Slot of the oldest target' },
+    { name: 'Tail', type: 'DINT', dir: 'int', d: 'Next free slot' },
+    { name: 'Front_Enc', type: 'DINT', dir: 'int', d: 'Encoder at the front of the box' },
+    { name: 'Eye_Prev', type: 'BOOL', dir: 'int', d: 'Eye last scan' },
+    { name: 'Box_Out', type: 'BOOL', dir: 'int', d: 'Back of a box this scan' }],
+  starter: `IF Eye AND NOT Eye_Prev THEN\n  Front_Enc := Enc;\nEND_IF;\nBox_Out := NOT Eye AND Eye_Prev;\nEye_Prev := Eye;\n\n// measure, queue, fire\n`,
+  hints: ['Use Queue as a ring buffer: write at Tail, read at Head, and move each one on with (x + 1) MOD 8 so it wraps from 7 back to 0. Pending tells you whether it is empty (0) or full (8).', 'Fire on Pending > 0 AND Enc >= Queue[Head]. Testing for = misses the box whenever the belt jumps past the exact count between scans.'],
+  solution: `IF Reset_PB THEN\n  Queue_Full := 0;\nEND_IF;\n\nIF Eye AND NOT Eye_Prev THEN\n  Front_Enc := Enc;\nEND_IF;\nBox_Out := NOT Eye AND Eye_Prev;\nEye_Prev := Eye;\n\nIF Box_Out THEN\n  Box_Len := Enc - Front_Enc;\n  IF Box_Len >= Long_Min THEN\n    IF Pending >= 8 THEN\n      Queue_Full := 1;\n    ELSE\n      Queue[Tail] := Enc + Divert_Dist;\n      Tail := (Tail + 1) MOD 8;\n      Pending := Pending + 1;\n    END_IF;\n  END_IF;\nEND_IF;\n\nDivert := 0;\nIF Pending > 0 THEN\n  IF Enc >= Queue[Head] THEN\n    Divert := 1;\n    Head := (Head + 1) MOD 8;\n    Pending := Pending - 1;\n    Diverted := Diverted + 1;\n  END_IF;\nEND_IF;\n`,
+  tests: (() => {
+    const box = (start, len, more) => [[1, { Enc: start, Eye: true, ...more }], [1, { Enc: start + len, Eye: false }]];
+    const run = (n, start, pitch, len) => Array.from({ length: n }, (_, k) => box(start + k * pitch, len)).flat();
+    return [
+      { name: 'Long, short, long', steps: [[1, { Long_Min: 100, Divert_Dist: 500 }], ...box(1000, 120), ...box(1200, 60), ...box(1400, 150), [1, { Enc: 1600 }], [1, { Enc: 1620 }], [1, { Enc: 1700 }], [1, { Enc: 2050 }], [1, { Enc: 2100 }]] },
+      { name: 'Length limits, stopped belt, jump past two targets', hidden: true, steps: [[1, { Long_Min: 100, Divert_Dist: 400 }], ...box(1000, 100), ...box(1150, 99), ...box(1300, 101), [3, {}], [1, { Enc: 1499 }], [1, { Enc: 1503 }], [3, {}], ...box(1600, 130), [1, { Enc: 1795 }], [1, { Enc: 2500 }], [1, {}], [1, {}]] },
+      { name: 'Twenty boxes, several in transit', hidden: true, steps: [[1, { Long_Min: 100, Divert_Dist: 500 }], ...run(20, 1000, 200, 120), [1, { Enc: 5200 }], [1, { Enc: 5400 }], [1, { Enc: 5600 }], [1, { Enc: 5800 }]] },
+      { name: 'Queue full, reset, then drain in order', hidden: true, steps: [[1, { Long_Min: 100, Divert_Dist: 5000 }], ...run(9, 1000, 200, 120), [2, { Reset_PB: true }], [1, { Reset_PB: false }], ...box(2900, 150), [1, { Reset_PB: true }], [1, { Reset_PB: false, Enc: 6110 }], [1, { Enc: 6125 }], ...box(6200, 110), [1, { Enc: 7525 }], [8, {}], [1, { Enc: 11300 }], [1, { Enc: 11310 }]] }];
+  })()
 }
-
-
 ];
 
 PROBLEMS.push(...NEW);

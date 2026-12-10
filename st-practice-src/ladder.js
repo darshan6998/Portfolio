@@ -156,6 +156,14 @@ const LADDER = {
 'comm-heartbeat-watchdog': {
   sol: `NEQ(Remote_HB,Last_HB) OTE(HB_Changed);\nMOV(Remote_HB,Last_HB);\nXIO(HB_Changed) TON(Stale_Tmr,2000,0);\nXIC(Stale_Tmr.DN) OTE(HB_Stale);\nXIC(HB_Stale) XIO(Comm_Fault) BST OTL(Comm_Fault) NXB ADD(Fault_Count,1,Fault_Count) BND;\nXIC(Reset_PB) XIO(HB_Stale) OTU(Comm_Fault);`,
   how: ['Rung 0 uses NEQ, so any change in either direction sets HB_Changed. Rung 1 then copies the value into Last_HB for the next scan. The order matters: compare first, copy second.', 'Rung 2 times with XIO HB_Changed, so the TON resets on every change. Its DN bit drives HB_Stale in rung 3.', 'Rung 4 latches the fault and counts it in one output branch. XIO Comm_Fault makes it true for one scan only. Rung 5 unlatches on reset, but only while the heartbeat is healthy.']
+},
+'split-range-output': {
+  sol: `MOV(0.0,Cool_Pct);\nMOV(0.0,Heat_Pct);\nXIC(Enable) LES(CV_Pct,40.0) CPT(Cool_Pct,(40.0-CV_Pct)*2.5);\nXIC(Enable) GRT(CV_Pct,60.0) CPT(Heat_Pct,(CV_Pct-60.0)*2.5);\nGRT(Cool_Pct,100.0) MOV(100.0,Cool_Pct);\nGRT(Heat_Pct,100.0) MOV(100.0,Heat_Pct);\nXIC(Enable) LIM(40.0,CV_Pct,60.0) OTE(In_Gap);`,
+  how: ['Rungs 0 and 1 close both valves every scan. A CPT only writes while its rung is true, so without these rungs a valve would keep its last position.', 'Rungs 2 and 3 open one valve each. LES 40 and GRT 60 cannot both be true, so the valves never overlap.', 'Rungs 4 and 5 clamp a wound-up PID at 100 %. Rung 6 uses LIM, which includes both edges of the gap.']
+},
+'sorter-divert-queue': {
+  sol: `XIC(Reset_PB) OTU(Queue_Full);\nXIC(Eye) XIO(Eye_Prev) MOV(Enc,Front_Enc);\nXIO(Eye) XIC(Eye_Prev) OTE(Box_Out);\nXIC(Eye) OTE(Eye_Prev);\nXIC(Box_Out) SUB(Enc,Front_Enc,Box_Len);\nXIC(Box_Out) GEQ(Box_Len,Long_Min) GEQ(Pending,8) OTL(Queue_Full);\nXIC(Box_Out) GEQ(Box_Len,Long_Min) LES(Pending,8) BST ADD(Enc,Divert_Dist,Queue[Tail]) NXB CPT(Tail,(Tail+1) MOD 8) NXB ADD(Pending,1,Pending) BND;\nGRT(Pending,0) GEQ(Enc,Queue[Head]) OTE(Divert);\nXIC(Divert) BST CPT(Head,(Head+1) MOD 8) NXB SUB(Pending,1,Pending) NXB ADD(Diverted,1,Diverted) BND;`,
+  how: ['Rungs 1–3 find the front and back of each box. Eye_Prev is written after both edges have been checked, so each edge lasts one scan.', 'Rung 5 tests for a full queue before rung 6 adds to it. The other way round, the eighth box would fill the queue and then set Queue_Full on the same scan.', 'Rung 6 stores the target at Queue[Tail], then moves Tail on. The branches run top to bottom, so the target is stored before the index changes.', 'Rung 7 fires on GEQ, so a belt that jumps past the target still diverts. Rung 8 removes the target on the same scan, so Divert is a one-scan pulse.']
 }
 };
 

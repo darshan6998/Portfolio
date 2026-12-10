@@ -2725,9 +2725,73 @@ Short := Count < D;
   tests: [
     { name: 'Heat up, soak, done', dt: 100, steps: [[3, { Setpoint: 1000.0, Band: 10.0, Soak_Time: 2, TC: [900.0, 910.0, 905.0, 920.0] }], [2, { Start: true }], [3, { Start: false }], [5, { TC: [995.0, 1000.0, 1005.0, 998.0] }], [10, {}], [10, {}]] },
     { name: 'Pause not restart, band edges, TC[3], held Start, abort', hidden: true, dt: 100, steps: [[2, { Setpoint: 1000.0, Band: 10.0, Soak_Time: 2, TC: [980.0, 980.0, 980.0, 980.0], Start: true }], [5, { TC: [990.0, 1010.0, 1000.0, 1000.0] }], [4, { TC: [990.0, 1010.0, 1000.0, 989.5] }], [5, { TC: [1000.0, 1000.0, 1000.0, 1000.0] }], [3, { Abort: true }], [2, { Abort: false, Start: false }], [2, { Start: true, TC: [1011.0, 1000.0, 1000.0, 1000.0] }], [25, { TC: [1000.0, 1000.0, 1000.0, 1000.0] }], [5, { TC: [900.0, 1000.0, 1000.0, 1000.0] }]] }]
+},
+// ---------------- 2026-12-09 ----------------
+{
+  id: 'split-range-output', title: 'Split-range heat / cool valves', diff: 'Easy', topics: ['Process control', 'Analog scaling', 'Clamping'],
+  desc: `<p>One temperature PID on a jacketed process skid drives two valves: cooling water on the low half of its output and steam on the high half. This is <b>split range</b>. Turn the PID output <code>CV_Pct</code> into the two valve positions.</p>
+<ul>
+<li><b>Cooling</b> (<code>Cool_Pct</code>): 100 % open at <code>CV_Pct</code> = 0, closing in a straight line to 0 % at 40.</li>
+<li><b>Heating</b> (<code>Heat_Pct</code>): 0 % at <code>CV_Pct</code> = 60, opening in a straight line to 100 % at 100.</li>
+<li>From <b>40 to 60</b>, edges included, both valves are closed and <code>In_Gap</code> is TRUE. The gap keeps the skid from heating and cooling at the same time.</li>
+<li>The PID can wind past either end (−10 or 120, say). Each valve position must always stay in 0–100 %.</li>
+<li>When <code>Enable</code> is FALSE, both valves are 0 % and <code>In_Gap</code> is FALSE.</li>
+</ul>`,
+  tags: [
+    { name: 'Enable', type: 'BOOL', dir: 'in', d: 'Temperature control on' },
+    { name: 'CV_Pct', type: 'REAL', dir: 'in', d: 'PID output, %' },
+    { name: 'Cool_Pct', type: 'REAL', dir: 'out', d: 'Cooling water valve, % open' },
+    { name: 'Heat_Pct', type: 'REAL', dir: 'out', d: 'Steam valve, % open' },
+    { name: 'In_Gap', type: 'BOOL', dir: 'out', d: 'Enabled, both valves closed' }],
+  starter: `Cool_Pct := 0.0;\nHeat_Pct := 0.0;\n\n// open only the valve that CV_Pct calls for\n`,
+  hints: ['Start each scan with both valves at 0.0. Then only the IF branch that applies has to write a position, and the gap and the disabled case take care of themselves.', 'Each valve goes through its full 100 % over 40 % of CV, so the slope is 2.5. Cooling is (40.0 − CV_Pct) × 2.5. Clamp both at 100.0.'],
+  solution: `Cool_Pct := 0.0;\nHeat_Pct := 0.0;\n\nIF Enable THEN\n  IF CV_Pct < 40.0 THEN\n    Cool_Pct := (40.0 - CV_Pct) * 2.5;\n  ELSIF CV_Pct > 60.0 THEN\n    Heat_Pct := (CV_Pct - 60.0) * 2.5;\n  END_IF;\nEND_IF;\n\nIF Cool_Pct > 100.0 THEN\n  Cool_Pct := 100.0;\nEND_IF;\nIF Heat_Pct > 100.0 THEN\n  Heat_Pct := 100.0;\nEND_IF;\n\nIn_Gap := Enable AND (CV_Pct >= 40.0) AND (CV_Pct <= 60.0);\n`,
+  tests: [
+    { name: 'Sweep from full cooling to full heating', steps: [[1, { Enable: true, CV_Pct: 0.0 }], [1, { CV_Pct: 20.0 }], [1, { CV_Pct: 50.0 }], [1, { CV_Pct: 80.0 }], [1, { CV_Pct: 100.0 }]] },
+    { name: 'Wound-up PID, gap edges, disable while open', hidden: true, steps: [[1, { Enable: true, CV_Pct: -10.0 }], [1, { CV_Pct: 120.0 }], [1, { CV_Pct: 40.0 }], [1, { CV_Pct: 39.0 }], [1, { CV_Pct: 60.0 }], [1, { CV_Pct: 61.0 }], [1, { CV_Pct: 90.0 }], [1, { Enable: false }], [1, { CV_Pct: 50.0 }], [1, { CV_Pct: 10.0 }], [1, { Enable: true }], [1, { CV_Pct: 75.0 }]] }]
+},
+{
+  id: 'sorter-divert-queue', title: 'Divert long boxes by encoder position', diff: 'Hard', topics: ['Conveyors', 'Tracking', 'Arrays', 'Motion'],
+  desc: `<p>A photo-eye measures each box on a conveyor, and a pusher further downstream diverts the long ones. Several boxes can be between the eye and the pusher at once, so keep a <b>queue</b> of encoder positions where the pusher must fire.</p>
+<p><code>Enc</code> is the belt encoder count. It only goes up (or holds, when the belt stops). Do this every scan, in this order:</p>
+<ol>
+<li><b>Reset:</b> while <code>Reset_PB</code> is on, clear <code>Queue_Full</code>. It clears nothing else.</li>
+<li><b>Front of a box:</b> when <code>Eye</code> goes from FALSE to TRUE, remember the encoder count.</li>
+<li><b>Back of a box:</b> when <code>Eye</code> goes from TRUE to FALSE, set <code>Box_Len</code> to the counts since the front. It holds until the next box.</li>
+<li><b>Queue it:</b> if that <code>Box_Len</code> is <code>Long_Min</code> or more, the target is the current <code>Enc</code> + <code>Divert_Dist</code>. Add it to the queue and add 1 to <code>Pending</code>. If 8 are already pending, throw the new target away and latch <code>Queue_Full</code> instead.</li>
+<li><b>Fire:</b> if anything is pending and <code>Enc</code> has <b>reached or passed</b> the oldest target, turn <code>Divert</code> on for this scan, remove that target (<code>Pending</code> goes down by 1) and add 1 to <code>Diverted</code>. Remove at most one target per scan. Otherwise <code>Divert</code> is FALSE.</li>
+</ol>
+<p class="note">The belt can move many counts in one scan. Once boxes are in the queue they come out oldest first, and the line runs all day, so the queue slots must be reused. <code>Queue</code> is yours to lay out as you like.</p>`,
+  tags: [
+    { name: 'Eye', type: 'BOOL', dir: 'in', d: 'Photo-eye, TRUE while a box blocks it' },
+    { name: 'Enc', type: 'DINT', dir: 'in', d: 'Belt encoder count' },
+    { name: 'Long_Min', type: 'DINT', dir: 'in', d: 'Shortest box to divert, counts' },
+    { name: 'Divert_Dist', type: 'DINT', dir: 'in', d: 'Eye to pusher, counts (always above 0)' },
+    { name: 'Reset_PB', type: 'BOOL', dir: 'in', d: 'Clears Queue_Full' },
+    { name: 'Box_Len', type: 'DINT', dir: 'out', d: 'Length of the last box, counts' },
+    { name: 'Pending', type: 'DINT', dir: 'out', d: 'Boxes waiting to be diverted' },
+    { name: 'Divert', type: 'BOOL', dir: 'out', d: 'Fire the pusher (one scan)' },
+    { name: 'Diverted', type: 'DINT', dir: 'out', d: 'Boxes diverted' },
+    { name: 'Queue_Full', type: 'BOOL', dir: 'out', d: 'A long box was missed' },
+    { name: 'Queue', type: 'DINT', dim: 8, dir: 'int', d: 'ARRAY[0..7] OF DINT, target positions' },
+    { name: 'Head', type: 'DINT', dir: 'int', d: 'Slot of the oldest target' },
+    { name: 'Tail', type: 'DINT', dir: 'int', d: 'Next free slot' },
+    { name: 'Front_Enc', type: 'DINT', dir: 'int', d: 'Encoder at the front of the box' },
+    { name: 'Eye_Prev', type: 'BOOL', dir: 'int', d: 'Eye last scan' },
+    { name: 'Box_Out', type: 'BOOL', dir: 'int', d: 'Back of a box this scan' }],
+  starter: `IF Eye AND NOT Eye_Prev THEN\n  Front_Enc := Enc;\nEND_IF;\nBox_Out := NOT Eye AND Eye_Prev;\nEye_Prev := Eye;\n\n// measure, queue, fire\n`,
+  hints: ['Use Queue as a ring buffer: write at Tail, read at Head, and move each one on with (x + 1) MOD 8 so it wraps from 7 back to 0. Pending tells you whether it is empty (0) or full (8).', 'Fire on Pending > 0 AND Enc >= Queue[Head]. Testing for = misses the box whenever the belt jumps past the exact count between scans.'],
+  solution: `IF Reset_PB THEN\n  Queue_Full := 0;\nEND_IF;\n\nIF Eye AND NOT Eye_Prev THEN\n  Front_Enc := Enc;\nEND_IF;\nBox_Out := NOT Eye AND Eye_Prev;\nEye_Prev := Eye;\n\nIF Box_Out THEN\n  Box_Len := Enc - Front_Enc;\n  IF Box_Len >= Long_Min THEN\n    IF Pending >= 8 THEN\n      Queue_Full := 1;\n    ELSE\n      Queue[Tail] := Enc + Divert_Dist;\n      Tail := (Tail + 1) MOD 8;\n      Pending := Pending + 1;\n    END_IF;\n  END_IF;\nEND_IF;\n\nDivert := 0;\nIF Pending > 0 THEN\n  IF Enc >= Queue[Head] THEN\n    Divert := 1;\n    Head := (Head + 1) MOD 8;\n    Pending := Pending - 1;\n    Diverted := Diverted + 1;\n  END_IF;\nEND_IF;\n`,
+  tests: (() => {
+    const box = (start, len, more) => [[1, { Enc: start, Eye: true, ...more }], [1, { Enc: start + len, Eye: false }]];
+    const run = (n, start, pitch, len) => Array.from({ length: n }, (_, k) => box(start + k * pitch, len)).flat();
+    return [
+      { name: 'Long, short, long', steps: [[1, { Long_Min: 100, Divert_Dist: 500 }], ...box(1000, 120), ...box(1200, 60), ...box(1400, 150), [1, { Enc: 1600 }], [1, { Enc: 1620 }], [1, { Enc: 1700 }], [1, { Enc: 2050 }], [1, { Enc: 2100 }]] },
+      { name: 'Length limits, stopped belt, jump past two targets', hidden: true, steps: [[1, { Long_Min: 100, Divert_Dist: 400 }], ...box(1000, 100), ...box(1150, 99), ...box(1300, 101), [3, {}], [1, { Enc: 1499 }], [1, { Enc: 1503 }], [3, {}], ...box(1600, 130), [1, { Enc: 1795 }], [1, { Enc: 2500 }], [1, {}], [1, {}]] },
+      { name: 'Twenty boxes, several in transit', hidden: true, steps: [[1, { Long_Min: 100, Divert_Dist: 500 }], ...run(20, 1000, 200, 120), [1, { Enc: 5200 }], [1, { Enc: 5400 }], [1, { Enc: 5600 }], [1, { Enc: 5800 }]] },
+      { name: 'Queue full, reset, then drain in order', hidden: true, steps: [[1, { Long_Min: 100, Divert_Dist: 5000 }], ...run(9, 1000, 200, 120), [2, { Reset_PB: true }], [1, { Reset_PB: false }], ...box(2900, 150), [1, { Reset_PB: true }], [1, { Reset_PB: false, Enc: 6110 }], [1, { Enc: 6125 }], ...box(6200, 110), [1, { Enc: 7525 }], [8, {}], [1, { Enc: 11300 }], [1, { Enc: 11310 }]] }];
+  })()
 }
-
-
 ];
 
 PROBLEMS.push(...NEW);
@@ -2997,6 +3061,14 @@ PROBLEMS.push(...NEW);
 'guaranteed-soak': {
   how: ['The start is edge-detected with Start_Prev, so a held start button does not keep clearing Soak_ms. Abort is handled after it, so abort wins in the same scan.', 'The loop starts from "in band" and "zero deviation" and looks at all four TCs: it keeps the largest absolute deviation and clears In_Band if any one is more than Band away. Using &gt; Band (not &gt;=) keeps the edges in band.', 'Soak_ms only grows inside IF Active AND In_Band. Nothing clears it when the load drifts out, so the soak pauses and carries on later. That is what makes it a guaranteed soak.', 'Once Soak_ms reaches Soak_Time × 1000 it is clamped, Soak_Done latches and Active drops, so the clock stops and Done stays on until the next start.'],
   pitfalls: ['Resetting Soak_ms when the load leaves the band (or using a TONR, which resets when its enable drops), so a short dip throws away the soak already done.', 'Starting on the level of Start instead of its rising edge, so holding it clears the soak every scan and the cycle never finishes.', 'Looping 0 TO 2, or using &gt;= Band, so the last thermocouple is ignored or a TC sitting exactly on the band edge counts as out.']
+},
+'split-range-output': {
+  how: ['Both valves start every scan at 0.0. Any case that does not open a valve (the gap, or Enable off) leaves it closed without extra code, and a valve can never keep an old position.', 'Each valve uses 40 % of the PID output for its whole travel, so the slope is 100 / 40 = 2.5. Cooling counts down from 40 and heating counts up from 60, so both are exactly 0 at the edge of the gap.', 'IF / ELSIF means only one valve can ever be written in a scan, so the skid cannot heat and cool together.', 'The branches already keep each position at 0 or above, so only the top needs a clamp. That handles a PID wound past 0 or 100.'],
+  pitfalls: ['No clamp, so a wound-up PID at 120 % asks for 150 % steam.', 'Writing the slope as 100 / 40. Those are integers, so Logix gets 2 instead of 2.5 and the valve only reaches 80 %.', 'Only writing the valves inside the IF branches with no reset to 0.0, so a valve stays open after the output moves into the gap or Enable drops.']
+},
+'sorter-divert-queue': {
+  how: ['The eye is edge-detected both ways with Eye_Prev. The rising edge saves the encoder count and the falling edge subtracts it, so the length is in belt counts and is right at any belt speed, even after a stop.', 'The target is worked out once, as the back of the box leaves the eye: Enc + Divert_Dist. From then on that number is all the pusher needs to know about the box.', 'Queue is a ring buffer. New targets go in at Tail and the oldest comes out at Head, and MOD 8 wraps each index from 7 back to 0, so eight slots serve any number of boxes. Pending tells full (8) from empty (0), because Head equals Tail in both cases.', 'Only the oldest target is checked, because boxes reach the pusher in the order they passed the eye. Divert starts each scan FALSE and the target is removed on the scan it fires, so a belt stopped on the target fires once.'],
+  pitfalls: ['Storing one target instead of a queue, so a second long box overwrites the first before it reaches the pusher.', 'Firing on Enc = Queue[Head]. If the belt jumps past that count between scans the box is missed, and every box behind it is stuck.', 'Not wrapping Head and Tail, so the ninth long box writes past the end of the array and faults the controller.']
 }
 };
 if (typeof module !== 'undefined') module.exports = EXPLAIN;
@@ -3159,6 +3231,14 @@ const LADDER = {
 'comm-heartbeat-watchdog': {
   sol: `NEQ(Remote_HB,Last_HB) OTE(HB_Changed);\nMOV(Remote_HB,Last_HB);\nXIO(HB_Changed) TON(Stale_Tmr,2000,0);\nXIC(Stale_Tmr.DN) OTE(HB_Stale);\nXIC(HB_Stale) XIO(Comm_Fault) BST OTL(Comm_Fault) NXB ADD(Fault_Count,1,Fault_Count) BND;\nXIC(Reset_PB) XIO(HB_Stale) OTU(Comm_Fault);`,
   how: ['Rung 0 uses NEQ, so any change in either direction sets HB_Changed. Rung 1 then copies the value into Last_HB for the next scan. The order matters: compare first, copy second.', 'Rung 2 times with XIO HB_Changed, so the TON resets on every change. Its DN bit drives HB_Stale in rung 3.', 'Rung 4 latches the fault and counts it in one output branch. XIO Comm_Fault makes it true for one scan only. Rung 5 unlatches on reset, but only while the heartbeat is healthy.']
+},
+'split-range-output': {
+  sol: `MOV(0.0,Cool_Pct);\nMOV(0.0,Heat_Pct);\nXIC(Enable) LES(CV_Pct,40.0) CPT(Cool_Pct,(40.0-CV_Pct)*2.5);\nXIC(Enable) GRT(CV_Pct,60.0) CPT(Heat_Pct,(CV_Pct-60.0)*2.5);\nGRT(Cool_Pct,100.0) MOV(100.0,Cool_Pct);\nGRT(Heat_Pct,100.0) MOV(100.0,Heat_Pct);\nXIC(Enable) LIM(40.0,CV_Pct,60.0) OTE(In_Gap);`,
+  how: ['Rungs 0 and 1 close both valves every scan. A CPT only writes while its rung is true, so without these rungs a valve would keep its last position.', 'Rungs 2 and 3 open one valve each. LES 40 and GRT 60 cannot both be true, so the valves never overlap.', 'Rungs 4 and 5 clamp a wound-up PID at 100 %. Rung 6 uses LIM, which includes both edges of the gap.']
+},
+'sorter-divert-queue': {
+  sol: `XIC(Reset_PB) OTU(Queue_Full);\nXIC(Eye) XIO(Eye_Prev) MOV(Enc,Front_Enc);\nXIO(Eye) XIC(Eye_Prev) OTE(Box_Out);\nXIC(Eye) OTE(Eye_Prev);\nXIC(Box_Out) SUB(Enc,Front_Enc,Box_Len);\nXIC(Box_Out) GEQ(Box_Len,Long_Min) GEQ(Pending,8) OTL(Queue_Full);\nXIC(Box_Out) GEQ(Box_Len,Long_Min) LES(Pending,8) BST ADD(Enc,Divert_Dist,Queue[Tail]) NXB CPT(Tail,(Tail+1) MOD 8) NXB ADD(Pending,1,Pending) BND;\nGRT(Pending,0) GEQ(Enc,Queue[Head]) OTE(Divert);\nXIC(Divert) BST CPT(Head,(Head+1) MOD 8) NXB SUB(Pending,1,Pending) NXB ADD(Diverted,1,Diverted) BND;`,
+  how: ['Rungs 1–3 find the front and back of each box. Eye_Prev is written after both edges have been checked, so each edge lasts one scan.', 'Rung 5 tests for a full queue before rung 6 adds to it. The other way round, the eighth box would fill the queue and then set Queue_Full on the same scan.', 'Rung 6 stores the target at Queue[Tail], then moves Tail on. The branches run top to bottom, so the target is stored before the index changes.', 'Rung 7 fires on GEQ, so a belt that jumps past the target still diverts. Rung 8 removes the target on the same scan, so Divert is a one-scan pulse.']
 }
 };
 
