@@ -1,5 +1,13 @@
 (function () {
 const LADDER = {
+'furnace-door-interlock': {
+  sol: `XIC(Door_Open_LS) XIC(Door_Closed_LS) OTE(Door_Fault);\nXIO(Burner_On) LES(Furnace_Temp,400.0) OTE(Door_Permit);\nXIC(Open_PB) XIO(Close_PB) XIC(Door_Permit) XIO(Door_Open_LS) XIO(Door_Fault) OTE(Open_Sol);\nXIC(Close_PB) XIO(Open_PB) XIO(Door_Closed_LS) XIO(Door_Fault) OTE(Close_Sol);\nXIC(Door_Closed_LS) XIO(Door_Fault) OTE(Heat_Permit);`,
+  how: ['Interlocks are what ladder was made for: every condition is a contact in series, and the rung reads like the spec.', 'Rung 1 uses LES for the strict "below 400". Rungs 2 and 3 each carry XIO of the other button and XIO of their own end limit.', 'Door_Fault is worked out on rung 0, so the rungs below it see this scan\'s value.']
+},
+'auto-restart-attempts': {
+  sol: `XIC(Motor_Run) TON(Good_Tmr,10000,0);\nXIC(Good_Tmr.DN) MOV(0,Attempts);\nXIC(Fault) ONS(Fault_Prev) XIO(Lockout) OTL(Tripped) ADD(Attempts,1,Attempts) GEQ(Attempts,3) OTL(Lockout);\nXIC(Tripped) XIO(Fault) XIO(Lockout) TON(Restart_Tmr,5000,0);\nXIC(Restart_Tmr.DN) OTU(Tripped);\nXIC(Reset_PB) XIO(Fault) BST OTU(Lockout) NXB OTU(Tripped) NXB MOV(0,Attempts) BND;\nXIC(Run_Cmd) XIO(Fault) XIO(Tripped) XIO(Lockout) OTE(Motor_Run);\nXIC(Tripped) XIO(Lockout) OTE(Restart_Wait);`,
+  how: ['Rungs 0–1 are the good-run timer. They come first, so a trip on the same scan the timer is done still counts as attempt 1. Rung 2: ONS gives one scan per fault. It sits before XIO(Lockout) so its storage bit tracks the fault even while locked out. Output instructions can sit in series in Logix, so OTL, ADD and then GEQ → OTL(Lockout) all run on that one scan.', 'Rungs 3–4: the TON times only while tripped with the fault clear, and its DN unlatches Tripped. A fault drops the rung and resets the TON.', 'Rung 5 is the operator reset. The motor and Restart_Wait OTEs come last so they see every latch updated this scan.']
+},
 'conveyor-prestart-horn': {
   sol: `XIC(Start_PB) ONS(Start_Prev) OTE(Start_Edge);\nBST XIO(EStop_OK) NXB XIC(Stop_PB) BND BST OTU(Warning) NXB OTU(Conveyor_Run) BND;\nXIC(EStop_OK) XIO(Stop_PB) XIC(Start_Edge) XIO(Conveyor_Run) OTL(Warning);\nXIC(Warning) TON(Warn_Tmr,3000,0);\nXIC(Warn_Tmr.DN) BST OTU(Warning) NXB OTL(Conveyor_Run) BND;\nXIC(Warning) OTE(Horn);`,
   how: ['Rung 0 turns each press into a one-scan Start_Edge with an ONS, so a held button only counts once.', 'Rung 1 is the cancel: XIO E-stop in parallel with XIC Stop (an OR) unlatches both Warning and the belt. Rung 2 latches Warning only with the line OK, a fresh press and the belt stopped.', 'Rung 3 times the warning with a TON, which resets whenever Warning drops. Rung 4 unlatches Warning and latches the belt on DN, and rung 5 sounds the horn from Warning.']
