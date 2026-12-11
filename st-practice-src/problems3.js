@@ -1083,7 +1083,69 @@ Short := Count < D;
       { name: 'Twenty boxes, several in transit', hidden: true, steps: [[1, { Long_Min: 100, Divert_Dist: 500 }], ...run(20, 1000, 200, 120), [1, { Enc: 5200 }], [1, { Enc: 5400 }], [1, { Enc: 5600 }], [1, { Enc: 5800 }]] },
       { name: 'Queue full, reset, then drain in order', hidden: true, steps: [[1, { Long_Min: 100, Divert_Dist: 5000 }], ...run(9, 1000, 200, 120), [2, { Reset_PB: true }], [1, { Reset_PB: false }], ...box(2900, 150), [1, { Reset_PB: true }], [1, { Reset_PB: false, Enc: 6110 }], [1, { Enc: 6125 }], ...box(6200, 110), [1, { Enc: 7525 }], [8, {}], [1, { Enc: 11300 }], [1, { Enc: 11310 }]] }];
   })()
+},
+{
+  id: 'furnace-door-interlock', title: 'Furnace door interlocks (hold-to-run)', diff: 'Easy', topics: ['Interlocks', 'Furnaces', 'Logic'],
+  desc: `<p>A batch furnace has a hydraulic door with an open and a close limit switch. The operator moves it with two hold-to-run buttons. Write the interlocks.</p>
+<ul>
+<li><code>Door_Fault</code> is TRUE when <code>Door_Open_LS</code> and <code>Door_Closed_LS</code> are both on. A door cannot be open and closed at once, so a switch has failed.</li>
+<li><code>Door_Permit</code> is TRUE when the burners are off (<code>Burner_On</code> is FALSE) <b>and</b> <code>Furnace_Temp</code> is below 400.0 °F. At exactly 400.0 the door stays shut.</li>
+<li><code>Open_Sol</code> is TRUE while <code>Open_PB</code> is held, <code>Close_PB</code> is not, the door is permitted, it is not already fully open, and there is no door fault.</li>
+<li><code>Close_Sol</code> is TRUE while <code>Close_PB</code> is held, <code>Open_PB</code> is not, it is not already fully closed, and there is no door fault. Closing needs no permit: shutting a hot furnace is always safe.</li>
+<li><code>Heat_Permit</code> is TRUE only when the door is proven closed: <code>Door_Closed_LS</code> on and no door fault.</li>
+</ul>
+<p class="note">If both buttons are pressed, neither solenoid fires.</p>`,
+  tags: [
+    { name: 'Open_PB', type: 'BOOL', dir: 'in', d: 'Hold to open' },
+    { name: 'Close_PB', type: 'BOOL', dir: 'in', d: 'Hold to close' },
+    { name: 'Door_Open_LS', type: 'BOOL', dir: 'in', d: 'Door fully open' },
+    { name: 'Door_Closed_LS', type: 'BOOL', dir: 'in', d: 'Door fully closed' },
+    { name: 'Burner_On', type: 'BOOL', dir: 'in', d: 'Any burner firing' },
+    { name: 'Furnace_Temp', type: 'REAL', dir: 'in', d: 'Chamber temperature, °F' },
+    { name: 'Door_Fault', type: 'BOOL', dir: 'out', d: 'Both limit switches on' },
+    { name: 'Door_Permit', type: 'BOOL', dir: 'out', d: 'Safe to open' },
+    { name: 'Open_Sol', type: 'BOOL', dir: 'out', d: 'Door open valve' },
+    { name: 'Close_Sol', type: 'BOOL', dir: 'out', d: 'Door close valve' },
+    { name: 'Heat_Permit', type: 'BOOL', dir: 'out', d: 'Burners may fire' }],
+  starter: `Door_Fault := Door_Open_LS AND Door_Closed_LS;\n\n// permits and solenoids\n`,
+  hints: ['Each output is a single Boolean assignment. Work out Door_Fault and Door_Permit first, then use them in the solenoid lines.', 'Use a strict &lt; for the temperature. Each solenoid needs AND NOT of the other button and AND NOT of its own end limit, or it keeps pushing against the stop.'],
+  solution: `Door_Fault := Door_Open_LS AND Door_Closed_LS;\nDoor_Permit := NOT Burner_On AND (Furnace_Temp < 400.0);\n\nOpen_Sol := Open_PB AND NOT Close_PB AND Door_Permit AND NOT Door_Open_LS AND NOT Door_Fault;\nClose_Sol := Close_PB AND NOT Open_PB AND NOT Door_Closed_LS AND NOT Door_Fault;\n\nHeat_Permit := Door_Closed_LS AND NOT Door_Fault;\n`,
+  tests: [
+    { name: 'Open the door, then close it', steps: [[1, { Door_Closed_LS: true, Furnace_Temp: 350.0 }], [1, { Open_PB: true }], [1, { Door_Closed_LS: false }], [1, { Door_Open_LS: true }], [1, { Open_PB: false, Close_PB: true }], [1, { Door_Open_LS: false }], [1, { Door_Closed_LS: true }], [1, { Close_PB: false, Burner_On: true }]] },
+    { name: 'Hot or firing, both buttons, failed switch', hidden: true, steps: [[1, { Door_Closed_LS: true, Furnace_Temp: 400.0, Open_PB: true }], [1, { Furnace_Temp: 399.5 }], [1, { Burner_On: true }], [1, { Burner_On: false, Close_PB: true }], [1, { Close_PB: false, Door_Closed_LS: false }], [1, { Open_PB: false, Close_PB: true, Furnace_Temp: 1200.0 }], [1, { Door_Open_LS: true, Door_Closed_LS: true }], [1, { Close_PB: false, Open_PB: true, Furnace_Temp: 100.0 }], [1, { Door_Open_LS: false }]] }]
+},
+{
+  id: 'auto-restart-attempts', title: 'Pump auto-restart with attempt limit', diff: 'Medium', topics: ['Motors', 'Timers', 'Alarms', 'Edge detection'],
+  desc: `<p>A remote booster pump trips now and then on a drive fault that clears by itself. Rather than call someone out every time, let it restart on its own, but only a few times. Do this every scan, in this order:</p>
+<ol>
+<li><b>Good run:</b> <code>Good_Tmr</code> (TONR, 10 s) times while <code>Motor_Run</code> (from last scan) is on. When it is done, set <code>Attempts</code> back to 0: the pump has proved itself.</li>
+<li><b>Trip:</b> when <code>Fault</code> goes from FALSE to TRUE and <code>Lockout</code> is off, set <code>Tripped</code>, add 1 to <code>Attempts</code>, and if <code>Attempts</code> has reached 3, set <code>Lockout</code>. A fault that stays on counts once.</li>
+<li><b>Restart delay:</b> <code>Restart_Tmr</code> (TONR, 5 s) times while <code>Tripped</code> is on, <code>Fault</code> is off and <code>Lockout</code> is off. When it is done, clear <code>Tripped</code>. If the fault comes back during the delay, the delay starts over once it clears.</li>
+<li><b>Reset:</b> while <code>Reset_PB</code> is on and <code>Fault</code> is off, clear <code>Lockout</code> and <code>Tripped</code>, and set <code>Attempts</code> to 0.</li>
+<li><b>Outputs:</b> <code>Motor_Run</code> = <code>Run_Cmd</code> and no <code>Fault</code>, not <code>Tripped</code>, not <code>Lockout</code>. <code>Restart_Wait</code> = <code>Tripped</code> and not <code>Lockout</code>.</li>
+</ol>
+<p class="note">A fault while locked out is not counted. Lockout needs a person: only Reset_PB clears it.</p>`,
+  tags: [
+    { name: 'Run_Cmd', type: 'BOOL', dir: 'in', d: 'Run request' },
+    { name: 'Fault', type: 'BOOL', dir: 'in', d: 'Drive fault active' },
+    { name: 'Reset_PB', type: 'BOOL', dir: 'in', d: 'Operator reset' },
+    { name: 'Motor_Run', type: 'BOOL', dir: 'out', d: 'Run the pump' },
+    { name: 'Restart_Wait', type: 'BOOL', dir: 'out', d: 'Waiting to restart by itself' },
+    { name: 'Attempts', type: 'DINT', dir: 'out', d: 'Trips since the last good run or reset' },
+    { name: 'Lockout', type: 'BOOL', dir: 'out', d: 'Too many trips, needs a reset' },
+    { name: 'Tripped', type: 'BOOL', dir: 'int', d: 'Stopped by a trip' },
+    { name: 'Fault_Prev', type: 'BOOL', dir: 'int', d: 'Fault last scan' },
+    { name: 'Restart_Tmr', type: 'FBD_TIMER', dir: 'int', d: 'TONR, 5 s' },
+    { name: 'Good_Tmr', type: 'FBD_TIMER', dir: 'int', d: 'TONR, 10 s' }],
+  starter: `// good run timer first\n\nIF Fault AND NOT Fault_Prev AND NOT Lockout THEN\n  // count the trip\nEND_IF;\nFault_Prev := Fault;\n\nRestart_Tmr.PRE := 5000;\n// restart delay, reset, outputs\n`,
+  hints: ['Edge-detect the fault with Fault_Prev, and update Fault_Prev every scan, outside the IF, so it keeps tracking even while locked out.', 'Enable Restart_Tmr with Tripped AND NOT Fault AND NOT Lockout. A TONR resets the moment its enable drops, so a fault during the delay restarts it for free.'],
+  solution: `Good_Tmr.PRE := 10000;\nGood_Tmr.TimerEnable := Motor_Run;\nTONR(Good_Tmr);\nIF Good_Tmr.DN THEN\n  Attempts := 0;\nEND_IF;\n\nIF Fault AND NOT Fault_Prev AND NOT Lockout THEN\n  Tripped := 1;\n  Attempts := Attempts + 1;\n  IF Attempts >= 3 THEN\n    Lockout := 1;\n  END_IF;\nEND_IF;\nFault_Prev := Fault;\n\nRestart_Tmr.PRE := 5000;\nRestart_Tmr.TimerEnable := Tripped AND NOT Fault AND NOT Lockout;\nTONR(Restart_Tmr);\nIF Restart_Tmr.DN THEN\n  Tripped := 0;\nEND_IF;\n\nIF Reset_PB AND NOT Fault THEN\n  Lockout := 0;\n  Tripped := 0;\n  Attempts := 0;\nEND_IF;\n\nMotor_Run := Run_Cmd AND NOT Fault AND NOT Tripped AND NOT Lockout;\nRestart_Wait := Tripped AND NOT Lockout;\n`,
+  tests: [
+    { name: 'One trip, auto restart, good run', dt: 250, steps: [[4, { Run_Cmd: true }], [4, { Fault: true }], [10, { Fault: false }], [15, {}], [50, {}]] },
+    { name: 'Held fault counts once, third trip locks out, reset', hidden: true, dt: 250, steps: [[4, { Run_Cmd: true }], [5, { Fault: true }], [25, { Fault: false }], [5, { Fault: true }], [25, { Fault: false }], [5, { Fault: true }], [30, { Fault: false }], [4, { Fault: true }], [4, { Reset_PB: true }], [4, { Fault: false }], [4, { Reset_PB: false }], [10, {}]] },
+    { name: 'Good run clears the count, fault during the delay', hidden: true, dt: 250, steps: [[4, { Run_Cmd: true }], [4, { Fault: true }], [25, { Fault: false }], [50, {}], [4, { Fault: true }], [10, { Fault: false }], [4, { Fault: true }], [10, { Fault: false }], [15, {}], [6, { Run_Cmd: false }], [4, { Run_Cmd: true }]] }]
 }
+
 ];
 
 PROBLEMS.push(...NEW);
