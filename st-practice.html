@@ -2852,6 +2852,88 @@ Short := Count < D;
     { name: 'One trip, auto restart, good run', dt: 250, steps: [[4, { Run_Cmd: true }], [4, { Fault: true }], [10, { Fault: false }], [15, {}], [50, {}]] },
     { name: 'Held fault counts once, third trip locks out, reset', hidden: true, dt: 250, steps: [[4, { Run_Cmd: true }], [5, { Fault: true }], [25, { Fault: false }], [5, { Fault: true }], [25, { Fault: false }], [5, { Fault: true }], [30, { Fault: false }], [4, { Fault: true }], [4, { Reset_PB: true }], [4, { Fault: false }], [4, { Reset_PB: false }], [10, {}]] },
     { name: 'Good run clears the count, fault during the delay', hidden: true, dt: 250, steps: [[4, { Run_Cmd: true }], [4, { Fault: true }], [25, { Fault: false }], [50, {}], [4, { Fault: true }], [10, { Fault: false }], [4, { Fault: true }], [10, { Fault: false }], [15, {}], [6, { Run_Cmd: false }], [4, { Run_Cmd: true }]] }]
+},
+// ---------------- 2026-12-11 ----------------
+{
+  id: 'case-packer-count', title: 'Case packer and pallet counts', diff: 'Medium', topics: ['Counters', 'Edge detection', 'Production tracking'],
+  desc: `<p>Parts drop off a conveyor into a shipping case. When the case has enough parts it is closed and goes onto a pallet. When the pallet is full the infeed stops until a forklift driver takes the pallet and presses <code>Pallet_Clear_PB</code>. Do this every scan, in this order:</p>
+<ol>
+<li><b>Pallet clear:</b> while <code>Pallet_Clear_PB</code> is on, set <code>Case_Count</code> to 0 and clear <code>Pallet_Full</code>. It does not touch <code>Parts_In_Case</code> or <code>Total_Cases</code>.</li>
+<li><b>Count parts:</b> on each rising edge of <code>Part_Eye</code>, add 1 to <code>Parts_In_Case</code>. Always count, even when the pallet is full: a part already on its way still lands in the case.</li>
+<li><b>Close the case:</b> <code>Case_Done</code> is TRUE for one scan when <code>Parts_In_Case</code> has <b>reached or passed</b> <code>Parts_Per_Case</code>, <code>Parts_Per_Case</code> is above 0, and the pallet is not full. On that scan set <code>Parts_In_Case</code> to 0 and add 1 to <code>Case_Count</code> and <code>Total_Cases</code>. If <code>Case_Count</code> has then reached <code>Cases_Per_Pallet</code>, set <code>Pallet_Full</code>.</li>
+<li><b>Infeed:</b> <code>Infeed_Run</code> = <code>Run_Cmd</code> AND NOT <code>Pallet_Full</code>.</li>
+</ol>
+<p class="note">The recipe can change mid-case. If an operator drops <code>Parts_Per_Case</code> from 12 to 6 with 8 parts already in, that case is closed straight away. A case waiting on a full pallet closes on the scan the pallet is cleared.</p>`,
+  tags: [
+    { name: 'Part_Eye', type: 'BOOL', dir: 'in', d: 'Photo-eye, TRUE while a part passes' },
+    { name: 'Parts_Per_Case', type: 'DINT', dir: 'in', d: 'Recipe: parts in a full case' },
+    { name: 'Cases_Per_Pallet', type: 'DINT', dir: 'in', d: 'Recipe: cases on a full pallet' },
+    { name: 'Run_Cmd', type: 'BOOL', dir: 'in', d: 'Line running' },
+    { name: 'Pallet_Clear_PB', type: 'BOOL', dir: 'in', d: 'Full pallet taken away' },
+    { name: 'Parts_In_Case', type: 'DINT', dir: 'out', d: 'Parts in the case being filled' },
+    { name: 'Case_Done', type: 'BOOL', dir: 'out', d: 'Close the case (one scan)' },
+    { name: 'Case_Count', type: 'DINT', dir: 'out', d: 'Cases on this pallet' },
+    { name: 'Total_Cases', type: 'DINT', dir: 'out', d: 'Cases since power-up, never reset' },
+    { name: 'Pallet_Full', type: 'BOOL', dir: 'out', d: 'Pallet full, infeed stopped' },
+    { name: 'Infeed_Run', type: 'BOOL', dir: 'out', d: 'Run the infeed conveyor' },
+    { name: 'Eye_Prev', type: 'BOOL', dir: 'int', d: 'Part_Eye last scan' }],
+  starter: `IF Pallet_Clear_PB THEN\n  // clear the pallet\nEND_IF;\n\nIF Part_Eye AND NOT Eye_Prev THEN\n  // count the part\nEND_IF;\nEye_Prev := Part_Eye;\n\n// close the case, then the infeed\n`,
+  hints: ['Case_Done must be written every scan, not just when a case closes. Set it FALSE first, then TRUE inside the IF, so it lasts exactly one scan.', 'Compare with Parts_In_Case &gt;= Parts_Per_Case, not =. If the recipe drops below the count already in the case, = never comes true again. And guard Parts_Per_Case &gt; 0, or a zero recipe closes an empty case every scan.'],
+  solution: `IF Pallet_Clear_PB THEN\n  Case_Count := 0;\n  Pallet_Full := 0;\nEND_IF;\n\nIF Part_Eye AND NOT Eye_Prev THEN\n  Parts_In_Case := Parts_In_Case + 1;\nEND_IF;\nEye_Prev := Part_Eye;\n\nCase_Done := 0;\nIF (Parts_In_Case >= Parts_Per_Case) AND (Parts_Per_Case > 0) AND NOT Pallet_Full THEN\n  Case_Done := 1;\n  Parts_In_Case := 0;\n  Case_Count := Case_Count + 1;\n  Total_Cases := Total_Cases + 1;\n  IF Case_Count >= Cases_Per_Pallet THEN\n    Pallet_Full := 1;\n  END_IF;\nEND_IF;\n\nInfeed_Run := Run_Cmd AND NOT Pallet_Full;\n`,
+  tests: (() => {
+    const part = (n) => Array.from({ length: n }, () => [[1, { Part_Eye: true }], [1, { Part_Eye: false }]]).flat();
+    return [
+      { name: 'Two cases fill a pallet, then clear', steps: [[1, { Parts_Per_Case: 4, Cases_Per_Pallet: 2, Run_Cmd: true }], ...part(4), ...part(3), [1, { Part_Eye: true }], [2, { Part_Eye: false }], [1, { Pallet_Clear_PB: true }], [1, { Pallet_Clear_PB: false }]] },
+      { name: 'Held eye, recipe drops mid-case, zero recipe', hidden: true, steps: [[1, { Parts_Per_Case: 4, Cases_Per_Pallet: 10, Run_Cmd: true }], [5, { Part_Eye: true }], [1, { Part_Eye: false }], ...part(2), [1, { Parts_Per_Case: 2 }], [1, {}], [1, { Parts_Per_Case: 0 }], ...part(3), [1, {}], [1, { Parts_Per_Case: 2 }], [1, {}]] },
+      { name: 'Parts keep landing while the pallet is full', hidden: true, steps: [[1, { Parts_Per_Case: 2, Cases_Per_Pallet: 1, Run_Cmd: true }], ...part(2), [1, {}], ...part(3), [2, {}], [1, { Pallet_Clear_PB: true }], [1, { Pallet_Clear_PB: false }], [1, { Pallet_Clear_PB: true }], [1, { Pallet_Clear_PB: false, Run_Cmd: false }], [1, { Run_Cmd: true }]] }];
+  })()
+},
+{
+  id: 'fill-preact-learn', title: 'Bulk fill with self-learning preact', diff: 'Hard', topics: ['Sequencing', 'CASE', 'Process', 'Timers', 'REAL math'],
+  desc: `<p>A bulk bag filler runs a fast gate and a slow (dribble) gate over a scale. Material is still falling when the gate shuts, so the slow gate must close a little <b>before</b> the target. That amount is the <code>Preact</code>, and the filler learns it from every fill. Use <code>Step</code> as the state, and do this every scan, in this order:</p>
+<ol>
+<li><b>Start:</b> on a rising edge of <code>Start_PB</code> while <code>Step</code> = 0, clear <code>Fill_Done</code> and go to step 10. A press during a fill is ignored.</li>
+<li><b>Settle timer:</b> <code>Settle_Tmr</code> (TONR, 2 s) times while <code>Step</code> = 30.</li>
+<li><b>Sequence:</b>
+<ul>
+<li>10, fast feed: when <code>Weight</code> ≥ <code>Target</code> − <code>Slow_Band</code>, go to 20.</li>
+<li>20, slow feed: when <code>Weight</code> ≥ <code>Target</code> − <code>Preact</code>, go to 30.</li>
+<li>30, settle: when <code>Settle_Tmr</code> is done, learn and finish: <code>Last_Error</code> := <code>Weight</code> − <code>Target</code>, then <code>Preact</code> := <code>Preact</code> + 0.5 × <code>Last_Error</code>, clamped to 0.0 … <code>Max_Preact</code>. Add 1 to <code>Fill_Count</code>, set <code>Fill_Done</code> and go to 0.</li>
+</ul>
+Move at most one step per scan.</li>
+<li><b>Abort:</b> while <code>Abort_PB</code> is on, go to 0. An aborted fill learns nothing and does not count.</li>
+<li><b>Gates:</b> <code>Fast_Gate</code> is on in step 10. <code>Slow_Gate</code> is on in steps 10 and 20.</li>
+</ol>
+<p class="note"><code>Preact</code> starts at 0.0 and keeps its value between fills. Falling material hits the scale hard, so the settled weight can read <i>lower</i> than the weight at cutoff: that is why the learned value needs a bottom clamp as well as a top one.</p>`,
+  tags: [
+    { name: 'Start_PB', type: 'BOOL', dir: 'in', d: 'Start a fill' },
+    { name: 'Abort_PB', type: 'BOOL', dir: 'in', d: 'Abort the fill' },
+    { name: 'Weight', type: 'REAL', dir: 'in', d: 'Scale weight, kg' },
+    { name: 'Target', type: 'REAL', dir: 'in', d: 'Fill target, kg' },
+    { name: 'Slow_Band', type: 'REAL', dir: 'in', d: 'Switch to slow feed this far below target, kg' },
+    { name: 'Max_Preact', type: 'REAL', dir: 'in', d: 'Largest preact allowed, kg' },
+    { name: 'Step', type: 'DINT', dir: 'out', d: '0 idle, 10 fast, 20 slow, 30 settle' },
+    { name: 'Fast_Gate', type: 'BOOL', dir: 'out', d: 'Fast feed gate' },
+    { name: 'Slow_Gate', type: 'BOOL', dir: 'out', d: 'Slow feed gate' },
+    { name: 'Preact', type: 'REAL', dir: 'out', d: 'Learned in-flight amount, kg' },
+    { name: 'Last_Error', type: 'REAL', dir: 'out', d: 'Settled weight minus target, last fill' },
+    { name: 'Fill_Count', type: 'DINT', dir: 'out', d: 'Completed fills' },
+    { name: 'Fill_Done', type: 'BOOL', dir: 'out', d: 'Last fill finished' },
+    { name: 'Start_Prev', type: 'BOOL', dir: 'int', d: 'Start_PB last scan' },
+    { name: 'Settle_Tmr', type: 'FBD_TIMER', dir: 'int', d: 'TONR, 2 s' }],
+  starter: `IF Start_PB AND NOT Start_Prev AND Step = 0 THEN\n  Fill_Done := 0;\n  Step := 10;\nEND_IF;\nStart_Prev := Start_PB;\n\nSettle_Tmr.PRE := 2000;\n// settle timer\n\nCASE Step OF\n  10: // fast feed\n  20: // slow feed\n  30: // settle, learn, finish\nEND_CASE;\n\n// abort, gates\n`,
+  hints: ['Call TONR before the CASE with TimerEnable := (Step = 30). It resets on its own whenever the fill is not settling, and the learning runs only on the one scan the CASE leaves step 30.', 'Clamp Preact after the update with two IFs (Logix ST has no LIMIT). Overshoot (positive error) raises it, a reading below target lowers it, and it must never go below 0.0 or above Max_Preact.'],
+  solution: `IF Start_PB AND NOT Start_Prev AND Step = 0 THEN\n  Fill_Done := 0;\n  Step := 10;\nEND_IF;\nStart_Prev := Start_PB;\n\nSettle_Tmr.PRE := 2000;\nSettle_Tmr.TimerEnable := (Step = 30);\nTONR(Settle_Tmr);\n\nCASE Step OF\n  10:\n    IF Weight >= Target - Slow_Band THEN\n      Step := 20;\n    END_IF;\n  20:\n    IF Weight >= Target - Preact THEN\n      Step := 30;\n    END_IF;\n  30:\n    IF Settle_Tmr.DN THEN\n      Last_Error := Weight - Target;\n      Preact := Preact + 0.5 * Last_Error;\n      IF Preact > Max_Preact THEN\n        Preact := Max_Preact;\n      END_IF;\n      IF Preact < 0.0 THEN\n        Preact := 0.0;\n      END_IF;\n      Fill_Count := Fill_Count + 1;\n      Fill_Done := 1;\n      Step := 0;\n    END_IF;\nEND_CASE;\n\nIF Abort_PB THEN\n  Step := 0;\nEND_IF;\n\nFast_Gate := (Step = 10);\nSlow_Gate := (Step = 10) OR (Step = 20);\n`,
+  tests: [
+    { name: 'Three fills, the preact learns', dt: 250, steps: [[1, { Target: 100.0, Slow_Band: 10.0, Max_Preact: 4.0, Weight: 0.0 }], [2, { Start_PB: true }], [2, { Start_PB: false, Weight: 60.0 }], [2, { Weight: 92.0 }], [3, { Weight: 100.0 }], [3, { Weight: 102.0 }], [8, {}],
+      [2, { Weight: 0.0 }], [2, { Start_PB: true }], [2, { Start_PB: false, Weight: 95.0 }], [2, { Weight: 99.0 }], [3, { Weight: 101.0 }], [8, {}],
+      [2, { Weight: 0.0 }], [2, { Start_PB: true }], [2, { Start_PB: false, Weight: 98.0 }], [2, { Weight: 98.5 }], [12, { Weight: 100.25 }]] },
+    { name: 'Clamp at the top and at zero', hidden: true, dt: 250, steps: [[1, { Target: 100.0, Slow_Band: 10.0, Max_Preact: 4.0, Weight: 0.0 }], [2, { Start_PB: true }], [2, { Start_PB: false, Weight: 50.0 }], [2, { Weight: 100.0 }], [12, { Weight: 112.0 }],
+      [2, { Weight: 0.0 }], [2, { Start_PB: true }], [2, { Start_PB: false, Weight: 96.0 }], [12, { Weight: 95.0 }],
+      [2, { Weight: 0.0 }], [2, { Start_PB: true }], [2, { Start_PB: false, Weight: 98.5 }], [12, { Weight: 94.0 }]] },
+    { name: 'Held start, press mid-fill, abort learns nothing', hidden: true, dt: 250, steps: [[1, { Target: 100.0, Slow_Band: 10.0, Max_Preact: 4.0, Weight: 0.0 }], [2, { Start_PB: true }], [2, { Weight: 95.0 }], [2, { Weight: 100.0 }], [12, { Weight: 102.0 }], [4, {}], [2, { Start_PB: false, Weight: 0.0 }],
+      [2, { Start_PB: true }], [2, { Start_PB: false, Weight: 95.0 }], [2, { Start_PB: true }], [2, { Start_PB: false, Weight: 97.0 }], [3, { Abort_PB: true }], [3, { Abort_PB: false, Weight: 105.0 }],
+      [2, { Weight: 0.0 }], [2, { Start_PB: true }], [2, { Start_PB: false, Weight: 99.0 }], [12, { Weight: 101.0 }]] }]
 }
 
 ];
@@ -2860,6 +2942,14 @@ PROBLEMS.push(...NEW);
 })();
 </script>
 <script>const EXPLAIN = {
+'case-packer-count': {
+  how: ['The pallet clear runs first, so a case that was waiting on a full pallet can close on the same scan the pallet is cleared.', 'Parts are counted on the rising edge of the eye with Eye_Prev, and Eye_Prev is updated every scan outside the IF, so a part that sits in front of the eye counts once.', 'Case_Done is set FALSE at the top of the close logic and TRUE only inside the IF, so it is a one-scan pulse. The test is &gt;=, so a case already past a newly lowered recipe still closes, and Parts_Per_Case &gt; 0 stops a zero recipe from closing an empty case every scan.', 'Pallet_Full is checked right after Case_Count goes up, and Infeed_Run is worked out last, so the infeed stops on the same scan the last case closes.'],
+  pitfalls: ['Counting on the level of Part_Eye, so a part that stays in front of the eye for five scans counts five times.', 'Closing the case on Parts_In_Case = Parts_Per_Case. When the recipe drops below the count already in the case, it never closes.', 'Leaving out the Parts_Per_Case &gt; 0 guard, so a recipe of 0 closes an empty case every scan and fills the pallet in a few milliseconds.']
+},
+'fill-preact-learn': {
+  how: ['The start is edge-detected and only accepted in step 0, so a held button cannot restart the filler the moment a fill finishes, and a press mid-fill changes nothing.', 'The TONR is called before the CASE with TimerEnable := (Step = 30). It times only while settling and resets as soon as the step changes, and the CASE leaves step 30 on the scan DN comes on, so the learning runs exactly once per fill.', 'Each CASE branch only moves to the next step. Only one branch runs per scan, so the sequence moves at most one step per scan even if the weight jumps straight past both cutoffs.', 'Preact + 0.5 × error is a gentle correction: overshoot raises the preact, undershoot lowers it, and the gain of 0.5 stops one odd fill swinging it too far. The two IFs clamp it, because Logix ST has no LIMIT. Abort only sets Step to 0, so an aborted fill never reaches the learning code.'],
+  pitfalls: ['Starting on the level of Start_PB, so holding the button at the end of a fill starts another one straight away.', 'No clamp, so one big overshoot (a lumpy bag) teaches a preact bigger than the dribble itself, or an impact-heavy fill drives it below zero.', 'Learning on an aborted fill, so a half-full bag that is stopped early pulls the preact down for every fill after it.']
+},
 'furnace-door-interlock': {
   how: ['Door_Fault and Door_Permit are worked out first, so the solenoid lines can use them by name. Every output is one Boolean assignment, recalculated every scan, so nothing stays on by accident.', 'Each solenoid has three kinds of condition: its own button held, the other button NOT held (both pressed means neither), and its own end limit NOT made, so the valve stops pushing once the door arrives.', 'Closing skips Door_Permit on purpose. An interlock should block the unsafe move (opening hot or while firing), never the move that makes things safe.', 'Heat_Permit uses AND NOT Door_Fault, so a stuck closed switch with the open switch also on can never prove the door shut.'],
   pitfalls: ['Using &lt;= 400.0, which lets the door open at exactly the limit.', 'Leaving out AND NOT of the other button, so pressing both drives both valves.', 'Taking Heat_Permit from Door_Closed_LS alone, so a failed switch lets the burners fire with the door open.']
@@ -3145,6 +3235,14 @@ if (typeof module !== 'undefined') module.exports = EXPLAIN;
 </script>
 <script>(function () {
 const LADDER = {
+'case-packer-count': {
+  sol: `XIC(Pallet_Clear_PB) BST MOV(0,Case_Count) NXB OTU(Pallet_Full) BND;\nXIC(Part_Eye) ONS(Eye_Prev) ADD(Parts_In_Case,1,Parts_In_Case);\nGEQ(Parts_In_Case,Parts_Per_Case) GRT(Parts_Per_Case,0) XIO(Pallet_Full) OTE(Case_Done);\nXIC(Case_Done) BST MOV(0,Parts_In_Case) NXB ADD(Case_Count,1,Case_Count) NXB ADD(Total_Cases,1,Total_Cases) BND;\nXIC(Case_Done) GEQ(Case_Count,Cases_Per_Pallet) OTL(Pallet_Full);\nXIC(Run_Cmd) XIO(Pallet_Full) OTE(Infeed_Run);`,
+  how: ['Rung 0 is the pallet clear, first so a waiting case can close on the same scan. Rung 1 counts with an ONS, whose storage bit tracks the eye every scan.', 'Rung 2 makes Case_Done with an OTE, so it is on for exactly the scan the conditions are true: GEQ (not EQU) for the recipe change, GRT 0 for a zero recipe, XIO of the full pallet.', 'Rung 3 resets the case and bumps both counts in parallel branches. Rung 4 checks the pallet on the same pulse, after Case_Count has gone up, and the infeed OTE comes last.']
+},
+'fill-preact-learn': {
+  sol: `XIC(Start_PB) ONS(Start_Prev) EQU(Step,0) BST OTU(Fill_Done) NXB MOV(10,Step) BND;\nEQU(Step,30) TON(Settle_Tmr,2000,0);\nEQU(Step,30) XIC(Settle_Tmr.DN) BST CPT(Last_Error,Weight-Target) NXB CPT(Preact,Preact+0.5*Last_Error) NXB GRT(Preact,Max_Preact) MOV(Max_Preact,Preact) NXB LES(Preact,0.0) MOV(0.0,Preact) NXB ADD(Fill_Count,1,Fill_Count) NXB OTL(Fill_Done) NXB MOV(0,Step) BND;\nEQU(Step,20) CMP(Weight >= Target - Preact) MOV(30,Step);\nEQU(Step,10) CMP(Weight >= Target - Slow_Band) MOV(20,Step);\nXIC(Abort_PB) MOV(0,Step);\nEQU(Step,10) OTE(Fast_Gate);\nBST EQU(Step,10) NXB EQU(Step,20) BND OTE(Slow_Gate);`,
+  how: ['Ladder has no CASE, so each step is a rung that starts with EQU(Step,n). Rungs run top to bottom in one scan, so the step rungs are in reverse order (30, then 20, then 10). A MOV to the next step lands on a rung that has already run, which keeps it to one step per scan.', 'The learning rung runs its branches in order, so the CPT for Preact sees the new Last_Error, and the GRT/LES clamps in the branches below see the new Preact.', 'The TON is enabled by EQU(Step,30) and resets whenever the fill is not settling. Abort is a plain MOV(0,Step) after the step rungs, and the gate OTEs come last so they see this scan\'s step.']
+},
 'furnace-door-interlock': {
   sol: `XIC(Door_Open_LS) XIC(Door_Closed_LS) OTE(Door_Fault);\nXIO(Burner_On) LES(Furnace_Temp,400.0) OTE(Door_Permit);\nXIC(Open_PB) XIO(Close_PB) XIC(Door_Permit) XIO(Door_Open_LS) XIO(Door_Fault) OTE(Open_Sol);\nXIC(Close_PB) XIO(Open_PB) XIO(Door_Closed_LS) XIO(Door_Fault) OTE(Close_Sol);\nXIC(Door_Closed_LS) XIO(Door_Fault) OTE(Heat_Permit);`,
   how: ['Interlocks are what ladder was made for: every condition is a contact in series, and the rung reads like the spec.', 'Rung 1 uses LES for the strict "below 400". Rungs 2 and 3 each carry XIO of the other button and XIO of their own end limit.', 'Door_Fault is worked out on rung 0, so the rungs below it see this scan\'s value.']
