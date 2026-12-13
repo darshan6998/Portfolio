@@ -180,6 +180,14 @@ const LADDER = {
 'sorter-divert-queue': {
   sol: `XIC(Reset_PB) OTU(Queue_Full);\nXIC(Eye) XIO(Eye_Prev) MOV(Enc,Front_Enc);\nXIO(Eye) XIC(Eye_Prev) OTE(Box_Out);\nXIC(Eye) OTE(Eye_Prev);\nXIC(Box_Out) SUB(Enc,Front_Enc,Box_Len);\nXIC(Box_Out) GEQ(Box_Len,Long_Min) GEQ(Pending,8) OTL(Queue_Full);\nXIC(Box_Out) GEQ(Box_Len,Long_Min) LES(Pending,8) BST ADD(Enc,Divert_Dist,Queue[Tail]) NXB CPT(Tail,(Tail+1) MOD 8) NXB ADD(Pending,1,Pending) BND;\nGRT(Pending,0) GEQ(Enc,Queue[Head]) OTE(Divert);\nXIC(Divert) BST CPT(Head,(Head+1) MOD 8) NXB SUB(Pending,1,Pending) NXB ADD(Diverted,1,Diverted) BND;`,
   how: ['Rungs 1–3 find the front and back of each box. Eye_Prev is written after both edges have been checked, so each edge lasts one scan.', 'Rung 5 tests for a full queue before rung 6 adds to it. The other way round, the eighth box would fill the queue and then set Queue_Full on the same scan.', 'Rung 6 stores the target at Queue[Tail], then moves Tail on. The branches run top to bottom, so the target is stored before the index changes.', 'Rung 7 fires on GEQ, so a belt that jumps past the target still diverts. Rung 8 removes the target on the same scan, so Divert is a one-scan pulse.']
+},
+'modbus-dint-words': {
+  sol: `XIO(Word_Swap) BST MOV(Reg_A,Hi) NXB MOV(Reg_B,Lo) BND;\nXIC(Word_Swap) BST MOV(Reg_B,Hi) NXB MOV(Reg_A,Lo) BND;\nCPT(Value,Hi*65536 + (Lo AND 16#FFFF));\nCPT(Lo,Write_SP AND 16#FFFF);\nCPT(Hi,(Write_SP - Lo) / 65536);\nXIO(Word_Swap) BST MOV(Hi,Out_A) NXB MOV(Lo,Out_B) BND;\nXIC(Word_Swap) BST MOV(Lo,Out_A) NXB MOV(Hi,Out_B) BND;`,
+  how: ['The first two rungs pick the high and low word with XIO / XIC of Word_Swap. MOV from an INT into a DINT sign-extends, just like ST.', 'CPT does the math in one expression. AND 16#FFFF makes the low word unsigned before it is added to the high word × 65536.', 'The split rungs reuse Hi and Lo. Subtracting the low word first makes the divide exact, and the last two rungs put the words out in the same order they came in.']
+},
+'time-proportioning-ssr': {
+  sol: `XIC(Enable) XIO(Cycle_Tmr.DN) TON(Cycle_Tmr,2000,0);\nEQU(Cycle_Tmr.ACC,0) BST CPT(On_Time_ms,TRN(Output_Pct*20.0)) NXB LES(On_Time_ms,200) MOV(0,On_Time_ms) NXB GRT(On_Time_ms,1800) MOV(2000,On_Time_ms) BND;\nXIC(Enable) BST GEQ(On_Time_ms,2000) NXB LES(Cycle_Tmr.ACC,On_Time_ms) BND OTE(SSR_Out);`,
+  how: ['Rung 0 is the self-restarting cycle timer: XIO of its own DN drops the rung for one scan after it finishes, which resets the TON.', 'Rung 1 only runs its branches while ACC = 0, at the start of a cycle. The branches run in order, so the LES and GRT limits see the new CPT result, and once LES has set 0 the GRT branch is false.', 'The output rung ORs the always-on case with the ACC compare, so 100 % stays on through the scan where ACC = 2000.']
 }
 };
 

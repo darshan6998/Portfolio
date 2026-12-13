@@ -1227,6 +1227,55 @@ Move at most one step per scan.</li>
       [2, { Start_PB: true }], [2, { Start_PB: false, Weight: 95.0 }], [2, { Start_PB: true }], [2, { Start_PB: false, Weight: 97.0 }], [3, { Abort_PB: true }], [3, { Abort_PB: false, Weight: 105.0 }],
       [2, { Weight: 0.0 }], [2, { Start_PB: true }], [2, { Start_PB: false, Weight: 99.0 }], [12, { Weight: 101.0 }]] }]
 }
+,{
+  id: 'modbus-dint-words', title: 'Modbus 32-bit value from two registers (word order)', diff: 'Medium', topics: ['Comms', 'Bit manipulation', 'Data handling'],
+  desc: `<p>A flow meter on Modbus TCP reports its totalizer as a 32-bit signed number split over two 16-bit holding registers, which arrive in the PLC as two <code>INT</code>s, <code>Reg_A</code> (first register) and <code>Reg_B</code> (second). You also write a 32-bit batch setpoint back to the meter the same way.</p>
+<ul><li><code>Word_Swap</code> = 0: the high word comes first (<code>Reg_A</code> is high, <code>Reg_B</code> is low). <code>Word_Swap</code> = 1: the low word comes first.</li>
+<li><code>Value</code> = high word × 65536 + low word, where the <b>low word is unsigned</b> (0–65535) and the high word carries the sign. An <code>INT</code> holding 16#86A0 reads as −31072, but as a low word it means 34464.</li>
+<li>Split <code>Write_SP</code> into <code>Out_A</code> and <code>Out_B</code> using the same word order, so that reading them back gives <code>Write_SP</code>. That has to work for negative setpoints too: −1 is 16#FFFF_FFFF, so both registers are −1.</li></ul>
+<p class="note">Assigning a DINT to an INT keeps the low 16 bits. Use <code>Hi</code> and <code>Lo</code> as working DINTs.</p>`,
+  tags: [
+    { name: 'Reg_A', type: 'INT', dir: 'in', d: 'First register read' },
+    { name: 'Reg_B', type: 'INT', dir: 'in', d: 'Second register read' },
+    { name: 'Word_Swap', type: 'BOOL', dir: 'in', d: '1 = low word first' },
+    { name: 'Write_SP', type: 'DINT', dir: 'in', d: 'Setpoint to send' },
+    { name: 'Value', type: 'DINT', dir: 'out', d: 'Combined 32-bit value' },
+    { name: 'Out_A', type: 'INT', dir: 'out', d: 'First register to write' },
+    { name: 'Out_B', type: 'INT', dir: 'out', d: 'Second register to write' },
+    { name: 'Hi', type: 'DINT', dir: 'int', d: 'Working high word' },
+    { name: 'Lo', type: 'DINT', dir: 'int', d: 'Working low word' }],
+  starter: `// pick the high and low words\nIF Word_Swap THEN\n  Hi := Reg_B;\n  Lo := Reg_A;\nELSE\n  Hi := Reg_A;\n  Lo := Reg_B;\nEND_IF;\n\n// combine, then split Write_SP\n`,
+  hints: ['Mask the low word with AND 16#FFFF before you add it. Lo := Reg_B sign-extends, so a register of 16#86A0 becomes −31072, and adding that takes 65536 off the total.', 'To split, take Lo := Write_SP AND 16#FFFF, then Hi := (Write_SP − Lo) / 65536. Plain Write_SP / 65536 rounds toward zero, so −100000 gives −1 instead of −2.'],
+  solution: `// pick the high and low words\nIF Word_Swap THEN\n  Hi := Reg_B;\n  Lo := Reg_A;\nELSE\n  Hi := Reg_A;\n  Lo := Reg_B;\nEND_IF;\n\n// low word is unsigned: strip the sign extension\nValue := Hi * 65536 + (Lo AND 16#FFFF);\n\n// split the setpoint: exact division, no rounding\nLo := Write_SP AND 16#FFFF;\nHi := (Write_SP - Lo) / 65536;\n\nIF Word_Swap THEN\n  Out_A := Lo;\n  Out_B := Hi;\nELSE\n  Out_A := Hi;\n  Out_B := Lo;\nEND_IF;\n`,
+  tests: [
+    { name: 'Both word orders', steps: [[1, { Reg_A: 1, Reg_B: -31072, Write_SP: 70000 }], [1, { Word_Swap: true, Reg_A: -31072, Reg_B: 1 }]] },
+    { name: 'Small values', steps: [[1, { Reg_A: 0, Reg_B: 1234, Write_SP: 500 }], [1, { Word_Swap: true, Reg_A: 1234, Reg_B: 0 }]] },
+    { name: 'Negative values', hidden: true, steps: [[1, { Reg_A: -1, Reg_B: -1, Write_SP: -1 }], [1, { Reg_A: -2, Reg_B: 31072, Write_SP: -100000 }], [1, { Word_Swap: true, Reg_A: 31072, Reg_B: -2, Write_SP: -70000 }]] },
+    { name: 'Low word above 32767 and the extremes', hidden: true, steps: [[1, { Reg_A: 0, Reg_B: -1, Write_SP: 65535 }], [1, { Reg_B: -32768, Write_SP: 2147483647 }], [1, { Reg_A: -32768, Reg_B: 0, Write_SP: -2147483648 }], [1, { Word_Swap: true, Reg_A: -1, Reg_B: 32767, Write_SP: 32768 }]] }]
+},
+{
+  id: 'time-proportioning-ssr', title: 'Time-proportioning heater output (SSR)', diff: 'Hard', topics: ['Timers', 'Process control', 'Furnace'],
+  desc: `<p>An electric furnace zone is switched by a solid-state relay. The PID loop gives <code>Output_Pct</code> (0–100 %), and you turn it into on/off pulses over a fixed <b>2 s</b> cycle: 25 % means on for 500 ms, then off for the rest of the cycle.</p>
+<ul><li>Time the cycle with <code>Cycle_Tmr</code> (TONR, 2000 ms) that restarts itself after each cycle while <code>Enable</code> is on.</li>
+<li><code>On_Time_ms</code> := <code>TRN(Output_Pct * 20.0)</code>, worked out <b>only when a new cycle starts</b> (whenever <code>Cycle_Tmr.ACC</code> = 0, which includes while disabled). A change mid-cycle waits for the next cycle, so a pulse is never cut short or stretched.</li>
+<li>Minimum pulse: an on-time under 200 ms becomes 0, and one over 1800 ms becomes 2000 (always on). 200 and 1800 themselves are kept. Out-of-range outputs fall into these rules.</li>
+<li><code>SSR_Out</code> is on while <code>Enable</code> and either <code>Cycle_Tmr.ACC</code> &lt; <code>On_Time_ms</code> or <code>On_Time_ms</code> &gt;= 2000, so 100 % has no off-blip when the cycle rolls over.</li>
+<li>Dropping <code>Enable</code> turns the SSR off at once and restarts the cycle from zero.</li></ul><p class="note">Scan time is 100 ms.</p>`,
+  tags: [
+    { name: 'Enable', type: 'BOOL', dir: 'in', d: 'Zone heating enabled' },
+    { name: 'Output_Pct', type: 'REAL', dir: 'in', d: 'PID output, %' },
+    { name: 'SSR_Out', type: 'BOOL', dir: 'out', d: 'Solid-state relay' },
+    { name: 'On_Time_ms', type: 'DINT', dir: 'out', d: 'On time this cycle' },
+    { name: 'Cycle_Tmr', type: 'FBD_TIMER', dir: 'int', d: 'TONR, 2 s cycle' }],
+  starter: `Cycle_Tmr.PRE := 2000;\nCycle_Tmr.TimerEnable := Enable AND NOT Cycle_Tmr.DN;\nTONR(Cycle_Tmr);\n\n// on-time at the start of each cycle\n`,
+  hints: ['Enable the TONR with Enable AND NOT Cycle_Tmr.DN. On the scan after it finishes, the enable drops for one scan, ACC goes back to 0 and the next cycle starts. Put the on-time calculation inside IF Cycle_Tmr.ACC = 0 so it only changes then.', 'Apply the 200 / 1800 ms limits with IF/ELSIF after TRN. For the output, OR in On_Time_ms &gt;= 2000, because on the scan the timer is done ACC = 2000 and ACC &lt; On_Time_ms is false.'],
+  solution: `Cycle_Tmr.PRE := 2000;\nCycle_Tmr.TimerEnable := Enable AND NOT Cycle_Tmr.DN;\nTONR(Cycle_Tmr);\n\n// new cycle (or idle): take a fresh on-time\nIF Cycle_Tmr.ACC = 0 THEN\n  On_Time_ms := TRN(Output_Pct * 20.0);\n  IF On_Time_ms < 200 THEN\n    On_Time_ms := 0;\n  ELSIF On_Time_ms > 1800 THEN\n    On_Time_ms := 2000;\n  END_IF;\nEND_IF;\n\nSSR_Out := Enable AND (On_Time_ms >= 2000 OR Cycle_Tmr.ACC < On_Time_ms);\n`,
+  tests: [
+    { name: 'Half power', dt: 100, steps: [[1, { Enable: true, Output_Pct: 50.0 }], [4, {}], [10, {}], [10, {}], [12, {}]] },
+    { name: 'A change waits for the next cycle', dt: 100, steps: [[3, { Enable: true, Output_Pct: 25.0 }], [7, { Output_Pct: 75.0 }], [16, {}], [6, {}]] },
+    { name: 'Minimum pulse and always on', hidden: true, dt: 100, steps: [[1, { Enable: true, Output_Pct: 5.0 }], [5, {}], [1, { Enable: false, Output_Pct: 95.0 }], [1, { Enable: true }], [20, {}], [3, {}], [1, { Enable: false, Output_Pct: 10.0 }], [1, { Output_Pct: 90.0 }], [1, { Output_Pct: 150.0 }], [1, { Output_Pct: -20.0 }], [1, { Output_Pct: 37.5 }]] },
+    { name: 'Enable drop restarts the cycle', hidden: true, dt: 100, steps: [[3, { Enable: true, Output_Pct: 50.0 }], [1, { Enable: false }], [3, { Enable: true }], [5, {}], [6, {}]] }]
+}
 
 ];
 
