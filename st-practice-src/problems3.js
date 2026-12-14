@@ -1,6 +1,8 @@
 (function () {
 // Gray code with the data-valid bit (15) set, for the encoder tests
 const g = (n) => 32768 | (n ^ (n >> 1));
+// ASCII string to a 16-byte SINT buffer (zero padded), for the barcode tests
+const bc = (s) => { const a = new Array(16).fill(0); for (let k = 0; k < s.length && k < 16; k++) a[k] = s.charCodeAt(k); return a; };
 const NEW = [
 // ---------------- 2026-11-26 ----------------
 {
@@ -1275,6 +1277,152 @@ Move at most one step per scan.</li>
     { name: 'A change waits for the next cycle', dt: 100, steps: [[3, { Enable: true, Output_Pct: 25.0 }], [7, { Output_Pct: 75.0 }], [16, {}], [6, {}]] },
     { name: 'Minimum pulse and always on', hidden: true, dt: 100, steps: [[1, { Enable: true, Output_Pct: 5.0 }], [5, {}], [1, { Enable: false, Output_Pct: 95.0 }], [1, { Enable: true }], [20, {}], [3, {}], [1, { Enable: false, Output_Pct: 10.0 }], [1, { Output_Pct: 90.0 }], [1, { Output_Pct: 150.0 }], [1, { Output_Pct: -20.0 }], [1, { Output_Pct: 37.5 }]] },
     { name: 'Enable drop restarts the cycle', hidden: true, dt: 100, steps: [[3, { Enable: true, Output_Pct: 50.0 }], [1, { Enable: false }], [3, { Enable: true }], [5, {}], [6, {}]] }]
+}
+,
+// ---------------- 2026-12-13 ----------------
+{
+  id: 'hpu-oil-temp', title: 'Hydraulic unit oil temperature (heater / cooler)', diff: 'Easy', topics: ['Hysteresis', 'Interlocks', 'Alarms'],
+  desc: `<p>A hydraulic power unit (HPU) on a furnace door and lift system keeps its oil between 30 and 50 °C. <code>Oil_Temp</code> is the reservoir temperature in °C. Every band below has a separate on and off point, so nothing chatters when the temperature sits near one of them.</p>
+<ul>
+<li><code>Heater_On</code> turns on at <b>25.0 °C or less</b> and off at <b>30.0 °C or more</b>. In between it stays as it was.</li>
+<li><code>Cooler_On</code> (the oil cooler fan) turns on at <b>50.0 °C or more</b> and off at <b>45.0 °C or less</b>. In between it stays as it was.</li>
+<li><code>Over_Temp_Trip</code> latches at <b>65.0 °C or more</b>. <code>Reset_PB</code> clears it only when the oil is <b>below 55.0 °C</b>. A reset while hotter is refused.</li>
+<li><code>Pump_Run</code> follows <code>Run_Cmd</code>, is stopped by the trip, and has a <b>cold-start permissive</b>: the pump may only <i>start</i> when <code>Oil_Temp</code> is 15.0 °C or more. Once running, it keeps running if the oil cools below 15 °C. After it stops, the permissive applies again.</li>
+</ul>
+<p class="note">All outputs start off. A pump that the trip stopped restarts after the reset if <code>Run_Cmd</code> is still on and the permissive is met.</p>`,
+  tags: [
+    { name: 'Oil_Temp', type: 'REAL', dir: 'in', d: 'Reservoir temperature, °C' },
+    { name: 'Run_Cmd', type: 'BOOL', dir: 'in', d: 'Run request from the sequence' },
+    { name: 'Reset_PB', type: 'BOOL', dir: 'in', d: 'Trip reset' },
+    { name: 'Heater_On', type: 'BOOL', dir: 'out', d: 'Immersion heater contactor' },
+    { name: 'Cooler_On', type: 'BOOL', dir: 'out', d: 'Oil cooler fan' },
+    { name: 'Over_Temp_Trip', type: 'BOOL', dir: 'out', d: 'Latched high-temperature trip' },
+    { name: 'Pump_Run', type: 'BOOL', dir: 'out', d: 'HPU pump motor' }],
+  starter: `// heater: on at 25 or less, off at 30 or more\nIF Oil_Temp <= 25.0 THEN\n  Heater_On := 1;\nEND_IF;\n\n// cooler, trip, pump\n`,
+  hints: ['Use IF / ELSIF with no ELSE for each band: one branch sets the bit, the other clears it, and between the two points nothing writes it, so it keeps its last value.', 'The cold-start permissive is a seal-in: Pump_Run := Run_Cmd AND NOT Over_Temp_Trip AND (Pump_Run OR Oil_Temp &gt;= 15.0). Pump_Run on the right side is last scan\'s value.'],
+  solution: `// heater band
+IF Oil_Temp <= 25.0 THEN
+  Heater_On := 1;
+ELSIF Oil_Temp >= 30.0 THEN
+  Heater_On := 0;
+END_IF;
+
+// cooler band
+IF Oil_Temp >= 50.0 THEN
+  Cooler_On := 1;
+ELSIF Oil_Temp <= 45.0 THEN
+  Cooler_On := 0;
+END_IF;
+
+// latched over-temperature trip
+IF Oil_Temp >= 65.0 THEN
+  Over_Temp_Trip := 1;
+ELSIF Reset_PB AND Oil_Temp < 55.0 THEN
+  Over_Temp_Trip := 0;
+END_IF;
+
+// pump: start permissive only, sealed in once running
+Pump_Run := Run_Cmd AND NOT Over_Temp_Trip AND (Pump_Run OR Oil_Temp >= 15.0);
+`,
+  tests: [
+    { name: 'Warm-up and cool-down', steps: [[1, { Oil_Temp: 20.0, Run_Cmd: true }], [1, { Oil_Temp: 27.0 }], [1, { Oil_Temp: 30.0 }], [1, { Oil_Temp: 40.0 }], [1, { Oil_Temp: 52.0 }], [1, { Oil_Temp: 47.0 }], [1, { Oil_Temp: 45.0 }]] },
+    { name: 'Cold-start permissive', steps: [[1, { Oil_Temp: 10.0, Run_Cmd: true }], [1, { Oil_Temp: 16.0 }], [1, { Oil_Temp: 12.0 }], [1, { Run_Cmd: false }], [1, { Run_Cmd: true }], [1, { Oil_Temp: 15.0 }]] },
+    { name: 'Bands entered from the other side', hidden: true, steps: [[1, { Oil_Temp: 35.0 }], [1, { Oil_Temp: 27.0 }], [1, { Oil_Temp: 25.0 }], [1, { Oil_Temp: 29.5 }], [1, { Oil_Temp: 31.0 }], [1, { Oil_Temp: 48.0 }], [1, { Oil_Temp: 50.0 }], [1, { Oil_Temp: 45.5 }], [1, { Oil_Temp: 44.0 }]] },
+    { name: 'Over-temp trip and reset', hidden: true, steps: [[1, { Oil_Temp: 40.0, Run_Cmd: true }], [1, { Oil_Temp: 66.0 }], [1, { Reset_PB: true }], [1, { Oil_Temp: 60.0 }], [1, { Reset_PB: false, Oil_Temp: 54.0 }], [1, {}], [1, { Reset_PB: true }], [1, { Reset_PB: false, Oil_Temp: 44.0 }]] }]
+},
+{
+  id: 'barcode-frame-parse', title: 'Barcode scanner frame parse (ASCII to DINT)', diff: 'Hard', topics: ['Comms', 'Arrays', 'Data handling'],
+  desc: `<p>A fixed-mount barcode scanner reads the part tag on each furnace basket and sends the result over a serial / Ethernet module into <code>Rx_Data</code>, an array of 16 <code>SINT</code>s holding ASCII bytes. <code>Rx_Len</code> is the number of bytes received in this message; anything past it is <b>left over from older messages</b> and must be ignored.</p>
+<p>A good frame is <b>STX</b> (2) at <code>Rx_Data[0]</code>, then ASCII digits <code>'0'</code>–<code>'9'</code> (48–57), then <b>ETX</b> (3). Bytes after the first ETX (a CR/LF, say) are ignored. The last digit before ETX is a <b>check digit</b>: the sum of the other digits MOD 10. <code>Part_Num</code> is the number made by the digits <i>without</i> the check digit. Example: STX <code>1 2 3 4 5 5</code> ETX is part 12345 (1+2+3+4+5 = 15, check digit 5).</p>
+<p>Parse once on the <b>rising edge</b> of <code>Rx_Done</code>. Check in this order and report the first failure in <code>Err_Code</code>:</p>
+<ol>
+<li><code>Rx_Len</code> below 3 or above 16.</li>
+<li><code>Rx_Data[0]</code> is not STX.</li>
+<li>No ETX in <code>Rx_Data[1]</code> to <code>Rx_Data[Rx_Len − 1]</code>.</li>
+<li>The number of bytes between STX and ETX is under 2 or over 10 (1–9 part digits plus the check digit, so the part number always fits in a DINT).</li>
+<li>One of those bytes is not an ASCII digit.</li>
+<li>The check digit is wrong.</li></ol>
+<ul><li>Good read: <code>Part_Num</code> = the number, <code>Read_OK</code> = 1, <code>Err_Code</code> = 0, and <code>Read_Count</code> goes up by 1 (good reads only).</li>
+<li>Bad read: <code>Part_Num</code> = 0, <code>Read_OK</code> = 0, <code>Err_Code</code> = the code above.</li>
+<li>Between triggers every output holds. Holding <code>Rx_Done</code> on does not parse again, even if the buffer changes.</li></ul>`,
+  tags: [
+    { name: 'Rx_Data', type: 'SINT', dim: 16, dir: 'in', d: 'ARRAY[0..15] OF SINT, ASCII bytes' },
+    { name: 'Rx_Len', type: 'DINT', dir: 'in', d: 'Bytes received' },
+    { name: 'Rx_Done', type: 'BOOL', dir: 'in', d: 'Message received' },
+    { name: 'Part_Num', type: 'DINT', dir: 'out', d: 'Decoded part number' },
+    { name: 'Read_OK', type: 'BOOL', dir: 'out', d: 'Last read was good' },
+    { name: 'Err_Code', type: 'DINT', dir: 'out', d: '0 good, 1–6 failure' },
+    { name: 'Read_Count', type: 'DINT', dir: 'out', d: 'Good reads' },
+    { name: 'Done_Prev', type: 'BOOL', dir: 'int', d: 'Rx_Done last scan' },
+    { name: 'i', type: 'DINT', dir: 'int', d: 'Loop index' },
+    { name: 'Etx_Pos', type: 'DINT', dir: 'int', d: 'Index of the first ETX, 0 = none' },
+    { name: 'Digits', type: 'DINT', dir: 'int', d: 'Bytes between STX and ETX' },
+    { name: 'Val', type: 'DINT', dir: 'int', d: 'Number being built' },
+    { name: 'Sum', type: 'DINT', dir: 'int', d: 'Sum of the part digits' },
+    { name: 'Err', type: 'DINT', dir: 'int', d: 'Working error code' }],
+  starter: `IF Rx_Done AND NOT Done_Prev THEN\n  Err := 0;\n  Etx_Pos := 0;\n  IF Rx_Len < 3 OR Rx_Len > 16 THEN\n    Err := 1;\n  ELSIF Rx_Data[0] <> 2 THEN\n    Err := 2;\n  ELSE\n    // find the first ETX, then check and convert the digits\n  END_IF;\n\n  // write the outputs\nEND_IF;\nDone_Prev := Rx_Done;\n`,
+  hints: ['Search FOR i := 1 TO Rx_Len − 1 and EXIT at the first byte equal to 3. Stopping at Rx_Len − 1 is what keeps stale bytes from an older, longer message out of the parse. Then Digits := Etx_Pos − 1.', 'A digit test is Rx_Data[i] &gt;= 48 AND Rx_Data[i] &lt;= 57, so \'/\' (47) and \':\' (58) fail. Build the number with Val := Val * 10 + (Rx_Data[i] − 48) for i up to Etx_Pos − 2, and compare Sum MOD 10 with Rx_Data[Etx_Pos − 1] − 48.'],
+  solution: `IF Rx_Done AND NOT Done_Prev THEN
+  Err := 0;
+  Etx_Pos := 0;
+  Val := 0;
+  Sum := 0;
+  IF Rx_Len < 3 OR Rx_Len > 16 THEN
+    Err := 1;
+  ELSIF Rx_Data[0] <> 2 THEN
+    Err := 2;
+  ELSE
+    // first ETX inside this message only
+    FOR i := 1 TO Rx_Len - 1 DO
+      IF Rx_Data[i] = 3 THEN
+        Etx_Pos := i;
+        EXIT;
+      END_IF;
+    END_FOR;
+    IF Etx_Pos = 0 THEN
+      Err := 3;
+    ELSE
+      Digits := Etx_Pos - 1;
+      IF Digits < 2 OR Digits > 10 THEN
+        Err := 4;
+      ELSE
+        FOR i := 1 TO Etx_Pos - 1 DO
+          IF Rx_Data[i] < 48 OR Rx_Data[i] > 57 THEN
+            Err := 5;
+            EXIT;
+          END_IF;
+        END_FOR;
+        IF Err = 0 THEN
+          // part digits, then the check digit
+          FOR i := 1 TO Etx_Pos - 2 DO
+            Val := Val * 10 + (Rx_Data[i] - 48);
+            Sum := Sum + (Rx_Data[i] - 48);
+          END_FOR;
+          IF Sum MOD 10 <> Rx_Data[Etx_Pos - 1] - 48 THEN
+            Err := 6;
+          END_IF;
+        END_IF;
+      END_IF;
+    END_IF;
+  END_IF;
+
+  IF Err = 0 THEN
+    Part_Num := Val;
+    Read_OK := 1;
+    Read_Count := Read_Count + 1;
+  ELSE
+    Part_Num := 0;
+    Read_OK := 0;
+  END_IF;
+  Err_Code := Err;
+END_IF;
+Done_Prev := Rx_Done;
+`,
+  tests: [
+    { name: 'Good reads', steps: [[1, { Rx_Data: bc('\x02123455\x03\r\n'), Rx_Len: 10, Rx_Done: true }], [1, { Rx_Done: false }], [1, { Rx_Data: bc('\x020077\x03'), Rx_Len: 6, Rx_Done: true }], [1, { Rx_Done: false }]] },
+    { name: 'Wrong check digit', steps: [[1, { Rx_Data: bc('\x02123456\x03'), Rx_Len: 8, Rx_Done: true }], [1, { Rx_Done: false }]] },
+    { name: 'Digit edges and bad characters', hidden: true, steps: [[1, { Rx_Data: bc('\x029098\x03'), Rx_Len: 6, Rx_Done: true }], [1, { Rx_Done: false }], [1, { Rx_Data: bc('\x021:23\x03'), Rx_Len: 6, Rx_Done: true }], [1, { Rx_Done: false }], [1, { Rx_Data: bc('\x0212/3\x03'), Rx_Len: 6, Rx_Done: true }], [1, { Rx_Done: false }], [1, { Rx_Data: bc('\x021234567895\x03'), Rx_Len: 12, Rx_Done: true }], [1, { Rx_Done: false }], [1, { Rx_Data: bc('\x0212345678901\x03'), Rx_Len: 13, Rx_Done: true }], [1, { Rx_Done: false }], [1, { Rx_Data: bc('\x025\x03'), Rx_Len: 3, Rx_Done: true }], [1, { Rx_Done: false }]] },
+    { name: 'Stale bytes, lengths, held trigger', hidden: true, steps: [[1, { Rx_Data: bc('\x0212340\x03'), Rx_Len: 7, Rx_Done: true }], [1, { Rx_Done: false }], [1, { Rx_Len: 6, Rx_Done: true }], [1, { Rx_Done: false }], [1, { Rx_Len: 20, Rx_Done: true }], [1, { Rx_Done: false }], [1, { Rx_Len: 2, Rx_Done: true }], [1, { Rx_Done: false }], [1, { Rx_Data: bc('X12340\x03'), Rx_Len: 7, Rx_Done: true }], [1, { Rx_Done: false }], [1, { Rx_Data: bc('\x0212340\x03'), Rx_Len: 7, Rx_Done: true }], [2, { Rx_Data: bc('\x02999\x03'), Rx_Len: 5 }], [1, { Rx_Done: false }], [1, { Rx_Done: true }]] }]
 }
 
 ];

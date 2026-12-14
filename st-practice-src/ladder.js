@@ -188,6 +188,10 @@ const LADDER = {
 'time-proportioning-ssr': {
   sol: `XIC(Enable) XIO(Cycle_Tmr.DN) TON(Cycle_Tmr,2000,0);\nEQU(Cycle_Tmr.ACC,0) BST CPT(On_Time_ms,TRN(Output_Pct*20.0)) NXB LES(On_Time_ms,200) MOV(0,On_Time_ms) NXB GRT(On_Time_ms,1800) MOV(2000,On_Time_ms) BND;\nXIC(Enable) BST GEQ(On_Time_ms,2000) NXB LES(Cycle_Tmr.ACC,On_Time_ms) BND OTE(SSR_Out);`,
   how: ['Rung 0 is the self-restarting cycle timer: XIO of its own DN drops the rung for one scan after it finishes, which resets the TON.', 'Rung 1 only runs its branches while ACC = 0, at the start of a cycle. The branches run in order, so the LES and GRT limits see the new CPT result, and once LES has set 0 the GRT branch is false.', 'The output rung ORs the always-on case with the ACC compare, so 100 % stays on through the scan where ACC = 2000.']
+},
+'hpu-oil-temp': {
+  sol: `LEQ(Oil_Temp,25.0) OTL(Heater_On);\nGEQ(Oil_Temp,30.0) OTU(Heater_On);\nGEQ(Oil_Temp,50.0) OTL(Cooler_On);\nLEQ(Oil_Temp,45.0) OTU(Cooler_On);\nGEQ(Oil_Temp,65.0) OTL(Over_Temp_Trip);\nXIC(Reset_PB) LES(Oil_Temp,55.0) OTU(Over_Temp_Trip);\nXIC(Run_Cmd) XIO(Over_Temp_Trip) BST XIC(Pump_Run) NXB GEQ(Oil_Temp,15.0) BND OTE(Pump_Run);`,
+  how: ['Each band is an OTL rung at one point and an OTU rung at the other. Between the two points neither rung is true, so the latched bit keeps its state, which is the hysteresis.', 'The trip latches at 65 °C. The unlatch rung needs Reset_PB AND LES 55.0, and since the latch rung is above it, a reset while hot can never leave the trip clear.', 'The pump rung is the classic seal-in: a parallel branch of XIC(Pump_Run) around the GEQ 15.0 permissive. The permissive only matters to start the pump, and the series XIC(Run_Cmd) and XIO(Over_Temp_Trip) break the seal.']
 }
 };
 
