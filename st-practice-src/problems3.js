@@ -1423,6 +1423,145 @@ Done_Prev := Rx_Done;
     { name: 'Wrong check digit', steps: [[1, { Rx_Data: bc('\x02123456\x03'), Rx_Len: 8, Rx_Done: true }], [1, { Rx_Done: false }]] },
     { name: 'Digit edges and bad characters', hidden: true, steps: [[1, { Rx_Data: bc('\x029098\x03'), Rx_Len: 6, Rx_Done: true }], [1, { Rx_Done: false }], [1, { Rx_Data: bc('\x021:23\x03'), Rx_Len: 6, Rx_Done: true }], [1, { Rx_Done: false }], [1, { Rx_Data: bc('\x0212/3\x03'), Rx_Len: 6, Rx_Done: true }], [1, { Rx_Done: false }], [1, { Rx_Data: bc('\x021234567895\x03'), Rx_Len: 12, Rx_Done: true }], [1, { Rx_Done: false }], [1, { Rx_Data: bc('\x0212345678901\x03'), Rx_Len: 13, Rx_Done: true }], [1, { Rx_Done: false }], [1, { Rx_Data: bc('\x025\x03'), Rx_Len: 3, Rx_Done: true }], [1, { Rx_Done: false }]] },
     { name: 'Stale bytes, lengths, held trigger', hidden: true, steps: [[1, { Rx_Data: bc('\x0212340\x03'), Rx_Len: 7, Rx_Done: true }], [1, { Rx_Done: false }], [1, { Rx_Len: 6, Rx_Done: true }], [1, { Rx_Done: false }], [1, { Rx_Len: 20, Rx_Done: true }], [1, { Rx_Done: false }], [1, { Rx_Len: 2, Rx_Done: true }], [1, { Rx_Done: false }], [1, { Rx_Data: bc('X12340\x03'), Rx_Len: 7, Rx_Done: true }], [1, { Rx_Done: false }], [1, { Rx_Data: bc('\x0212340\x03'), Rx_Len: 7, Rx_Done: true }], [2, { Rx_Data: bc('\x02999\x03'), Rx_Len: 5 }], [1, { Rx_Done: false }], [1, { Rx_Done: true }]] }]
+},
+// ---------------- 2026-12-14 ----------------
+{
+  id: 'merge-alternate', title: 'Two-lane merge with alternating priority', diff: 'Medium', topics: ['Interlocks', 'Conveyors', 'Arbitration'],
+  desc: `<p>Two infeed conveyors, lane A and lane B, feed one merge conveyor. Each lane has a photo-eye at its discharge end that is on while a product is waiting there (<code>A_Ready</code>, <code>B_Ready</code>). <code>Merge_Clear</code> is on when the merge belt has room for another product. Only one lane may release at a time.</p>
+<ul>
+<li>While <code>Run_Cmd</code> is on, the merge is clear and <b>no release is active</b>, grant a lane that has a product waiting by turning on <code>A_Release</code> or <code>B_Release</code>. Never turn both on.</li>
+<li>If only one lane is ready, it goes. If <b>both</b> are ready, give it to the lane that did <i>not</i> get the last grant, so neither lane starves. <code>Last_Was_A</code> remembers which lane was granted last; after power-up (FALSE) a tie goes to A.</li>
+<li>A release holds until that lane's eye clears (the product has left). It does not need <code>Merge_Clear</code> to stay on, because the product it just released fills the merge.</li>
+<li>When a release ends because its eye cleared, add 1 to <code>Merge_Count</code>. A new grant may be made on the same scan if the merge is still clear.</li>
+<li>Dropping <code>Run_Cmd</code> cancels any release at once, without counting it.</li>
+</ul>`,
+  tags: [
+    { name: 'Run_Cmd', type: 'BOOL', dir: 'in', d: 'Merge running' },
+    { name: 'Merge_Clear', type: 'BOOL', dir: 'in', d: 'Room on the merge belt' },
+    { name: 'A_Ready', type: 'BOOL', dir: 'in', d: 'Product waiting at lane A' },
+    { name: 'B_Ready', type: 'BOOL', dir: 'in', d: 'Product waiting at lane B' },
+    { name: 'A_Release', type: 'BOOL', dir: 'out', d: 'Run lane A discharge belt' },
+    { name: 'B_Release', type: 'BOOL', dir: 'out', d: 'Run lane B discharge belt' },
+    { name: 'Merge_Count', type: 'DINT', dir: 'out', d: 'Products merged' },
+    { name: 'Last_Was_A', type: 'BOOL', dir: 'int', d: 'Last grant went to lane A' }],
+  starter: `// 1. end a release when its eye clears\n\n// 2. cancel on Run_Cmd off\n\n// 3. grant one lane when idle and clear\nIF Run_Cmd AND Merge_Clear AND NOT A_Release AND NOT B_Release THEN\n\nEND_IF;\n`,
+  hints: ['End releases first, then grant. That order lets a new grant follow on the same scan, and the grant IF can then simply require both releases to be off.', 'Lane A wins when A_Ready AND (NOT B_Ready OR NOT Last_Was_A). Put B in the ELSIF, so the two grants can never both happen in one scan.'],
+  solution: `// a release ends when its product has left the eye
+IF A_Release AND NOT A_Ready THEN
+  A_Release := 0;
+  Merge_Count := Merge_Count + 1;
+END_IF;
+IF B_Release AND NOT B_Ready THEN
+  B_Release := 0;
+  Merge_Count := Merge_Count + 1;
+END_IF;
+
+IF NOT Run_Cmd THEN
+  A_Release := 0;
+  B_Release := 0;
+END_IF;
+
+// grant one lane, alternating on a tie
+IF Run_Cmd AND Merge_Clear AND NOT A_Release AND NOT B_Release THEN
+  IF A_Ready AND (NOT B_Ready OR NOT Last_Was_A) THEN
+    A_Release := 1;
+    Last_Was_A := 1;
+  ELSIF B_Ready THEN
+    B_Release := 1;
+    Last_Was_A := 0;
+  END_IF;
+END_IF;
+`,
+  tests: [
+    { name: 'One lane at a time', steps: [[1, { Run_Cmd: true, Merge_Clear: true }], [1, { A_Ready: true }], [1, { Merge_Clear: false }], [1, { A_Ready: false }], [1, { B_Ready: true }], [1, { Merge_Clear: true }], [1, { Merge_Clear: false }], [1, { B_Ready: false }]] },
+    { name: 'First tie goes to A', steps: [[1, { Run_Cmd: true }], [1, { A_Ready: true, B_Ready: true }], [1, { Merge_Clear: true }], [1, { Merge_Clear: false, A_Ready: false }], [1, { Merge_Clear: true }]] },
+    { name: 'Ties alternate', hidden: true, steps: [[1, { Run_Cmd: true, Merge_Clear: true, A_Ready: true, B_Ready: true }], [1, { Merge_Clear: false, A_Ready: false }], [1, { Merge_Clear: true, A_Ready: true }], [1, { Merge_Clear: false, B_Ready: false }], [1, { Merge_Clear: true, B_Ready: true }], [1, { Merge_Clear: false, A_Ready: false }], [1, { Merge_Clear: true, A_Ready: true }], [1, { Merge_Clear: false, B_Ready: false }], [1, { B_Ready: true }]] },
+    { name: 'Run drop and back-to-back grants', hidden: true, steps: [[1, { Merge_Clear: true, A_Ready: true, B_Ready: true }], [1, { Run_Cmd: true }], [1, { Run_Cmd: false }], [1, { Run_Cmd: true }], [1, { B_Ready: false }], [1, { A_Ready: false }], [1, { B_Ready: true }], [1, { Run_Cmd: false }], [1, { Run_Cmd: true, Merge_Clear: false }]] }]
+},
+{
+  id: 'axis-homing', title: 'Axis homing sequence (seek, back off, creep)', diff: 'Hard', topics: ['CASE', 'Motion', 'Sequencing', 'Timers'],
+  desc: `<p>A furnace charge car is driven by a VFD and tracked by an incremental encoder (<code>Enc_Count</code>). After power-up its counts mean nothing until it is <b>homed</b> against the home limit switch <code>Home_LS</code>. Write the homing sequence as a <code>CASE</code> on <code>Step</code>:</p>
+<ol>
+<li><b>Idle (0).</b> A <b>rising edge</b> of <code>Home_PB</code> starts homing: go to 10 and clear <code>Homed</code> and <code>Home_Fault</code>. A held button must not start it again after it finishes, and pressing it while homing does nothing.</li>
+<li><b>Seek (10).</b> Drive reverse at fast speed until <code>Home_LS</code> is on, then go to 20. If the car is already on the switch, this happens on the first scan.</li>
+<li><b>Back off (20).</b> Drive forward at slow speed until <code>Home_LS</code> goes off, then go to 30.</li>
+<li><b>Creep (30).</b> Drive reverse at slow speed until <code>Home_LS</code> comes on again. On that scan save <code>Home_Offset := Enc_Count</code>, set <code>Homed</code> and go back to 0. Homing on the slow approach is what makes it repeatable.</li>
+</ol>
+<ul>
+<li>Outputs: <code>Move_Rev</code> in 10 and 30, <code>Move_Fwd</code> in 20, <code>Slow_Speed</code> in 20 and 30. All off in 0.</li>
+<li>The whole sequence must finish within <b>10 s</b> (use the <code>Home_Tmr</code> TONR). If it doesn't, latch <code>Home_Fault</code> and go to 0.</li>
+<li><code>Stop_PB</code> aborts to 0 at any time. The car is left not homed, with no fault.</li>
+<li><code>Position</code> = <code>Enc_Count − Home_Offset</code> while <code>Homed</code>, otherwise 0.</li>
+</ul>
+<p class="note">Scan time is 100 ms.</p>`,
+  tags: [
+    { name: 'Home_PB', type: 'BOOL', dir: 'in', d: 'Start homing' },
+    { name: 'Stop_PB', type: 'BOOL', dir: 'in', d: 'Abort' },
+    { name: 'Home_LS', type: 'BOOL', dir: 'in', d: 'Home limit switch' },
+    { name: 'Enc_Count', type: 'DINT', dir: 'in', d: 'Raw encoder counts' },
+    { name: 'Move_Fwd', type: 'BOOL', dir: 'out', d: 'VFD run forward' },
+    { name: 'Move_Rev', type: 'BOOL', dir: 'out', d: 'VFD run reverse' },
+    { name: 'Slow_Speed', type: 'BOOL', dir: 'out', d: 'VFD preset: creep speed' },
+    { name: 'Homed', type: 'BOOL', dir: 'out', d: 'Position is valid' },
+    { name: 'Home_Fault', type: 'BOOL', dir: 'out', d: 'Homing timed out' },
+    { name: 'Home_Offset', type: 'DINT', dir: 'out', d: 'Counts at the home point' },
+    { name: 'Position', type: 'DINT', dir: 'out', d: 'Counts from home' },
+    { name: 'Step', type: 'DINT', dir: 'int', d: '0, 10, 20, 30' },
+    { name: 'Start_Edge', type: 'BOOL', dir: 'int', d: 'One-scan start' },
+    { name: 'PB_Prev', type: 'BOOL', dir: 'int', d: 'Home_PB last scan' },
+    { name: 'Home_Tmr', type: 'FBD_TIMER', dir: 'int', d: 'TONR, homing timeout' }],
+  starter: `Start_Edge := Home_PB AND NOT PB_Prev;\nPB_Prev := Home_PB;\n\nCASE Step OF\n  0:\n    // idle\n  10:\n    // seek reverse, fast\nEND_CASE;\n`,
+  hints: ['Run Home_Tmr with TimerEnable := Step &lt;&gt; 0. It resets by itself every time the sequence goes back to 0, so a second attempt after a fault starts with a fresh 10 s.', 'Step 20 waits for NOT Home_LS and step 30 for Home_LS. Capture Enc_Count only in step 30: the fast approach in step 10 overshoots by a different amount every time.'],
+  solution: `Start_Edge := Home_PB AND NOT PB_Prev;
+PB_Prev := Home_PB;
+
+IF Start_Edge AND Step = 0 THEN
+  Step := 10;
+  Homed := 0;
+  Home_Fault := 0;
+END_IF;
+
+IF Stop_PB THEN
+  Step := 0;
+END_IF;
+
+// 10 s for the whole sequence
+Home_Tmr.PRE := 10000;
+Home_Tmr.TimerEnable := Step <> 0;
+TONR(Home_Tmr);
+IF Home_Tmr.DN THEN
+  Step := 0;
+  Home_Fault := 1;
+END_IF;
+
+CASE Step OF
+  10: // seek reverse, fast
+    IF Home_LS THEN Step := 20; END_IF;
+  20: // back off forward, slow
+    IF NOT Home_LS THEN Step := 30; END_IF;
+  30: // creep reverse, slow, home on the edge
+    IF Home_LS THEN
+      Home_Offset := Enc_Count;
+      Homed := 1;
+      Step := 0;
+    END_IF;
+END_CASE;
+
+Move_Rev := (Step = 10) OR (Step = 30);
+Move_Fwd := Step = 20;
+Slow_Speed := (Step = 20) OR (Step = 30);
+
+IF Homed THEN
+  Position := Enc_Count - Home_Offset;
+ELSE
+  Position := 0;
+END_IF;
+`,
+  tests: [
+    { name: 'Normal homing', dt: 100, steps: [[3, { Enc_Count: 5000 }], [1, { Home_PB: true }], [5, { Home_PB: false, Enc_Count: 3000 }], [5, { Home_LS: true, Enc_Count: 1200 }], [5, { Home_LS: false, Enc_Count: 1350 }], [5, { Home_LS: true, Enc_Count: 1310 }], [4, { Enc_Count: 1810 }]] },
+    { name: 'Already on the switch', hidden: true, dt: 100, steps: [[1, { Home_LS: true, Enc_Count: 100 }], [1, { Home_PB: true }], [4, { Home_PB: false }], [4, { Home_LS: false, Enc_Count: 180 }], [4, { Home_LS: true, Enc_Count: 150 }], [4, { Enc_Count: -350 }]] },
+    { name: 'Held button, then re-home', hidden: true, dt: 100, steps: [[1, { Home_PB: true, Enc_Count: 2000 }], [4, { Home_LS: true, Enc_Count: 400 }], [4, { Home_LS: false, Enc_Count: 450 }], [4, { Home_LS: true, Enc_Count: 420 }], [4, { Enc_Count: 520 }], [1, { Home_PB: false }], [1, { Home_PB: true }], [4, {}]] },
+    { name: 'Timeout, retry, stop', hidden: true, dt: 100, steps: [[1, { Home_PB: true, Enc_Count: 900 }], [50, { Home_PB: false }], [55, {}], [1, { Home_PB: true }], [4, { Home_PB: false }], [1, { Stop_PB: true }], [4, { Stop_PB: false }]] }]
 }
 
 ];
