@@ -1562,6 +1562,118 @@ END_IF;
     { name: 'Already on the switch', hidden: true, dt: 100, steps: [[1, { Home_LS: true, Enc_Count: 100 }], [1, { Home_PB: true }], [4, { Home_PB: false }], [4, { Home_LS: false, Enc_Count: 180 }], [4, { Home_LS: true, Enc_Count: 150 }], [4, { Enc_Count: -350 }]] },
     { name: 'Held button, then re-home', hidden: true, dt: 100, steps: [[1, { Home_PB: true, Enc_Count: 2000 }], [4, { Home_LS: true, Enc_Count: 400 }], [4, { Home_LS: false, Enc_Count: 450 }], [4, { Home_LS: true, Enc_Count: 420 }], [4, { Enc_Count: 520 }], [1, { Home_PB: false }], [1, { Home_PB: true }], [4, {}]] },
     { name: 'Timeout, retry, stop', hidden: true, dt: 100, steps: [[1, { Home_PB: true, Enc_Count: 900 }], [50, { Home_PB: false }], [55, {}], [1, { Home_PB: true }], [4, { Home_PB: false }], [1, { Stop_PB: true }], [4, { Stop_PB: false }]] }]
+},
+{
+  id: 'agitator-interval', title: 'Quench tank agitator run / rest cycle', diff: 'Easy', topics: ['Timers', 'Sequencing', 'Counters'],
+  desc: `<p>The agitator in a quench tank doesn't run all the time. While enabled it runs for <code>Run_Time</code> ms, rests for <code>Rest_Time</code> ms, and repeats. Use the two TONR timers <code>Run_Tmr</code> and <code>Rest_Tmr</code>, and the bit <code>Resting</code> to remember which phase you are in.</p>
+<ul>
+<li>The cycle runs while <code>Enable</code> is on and <code>Motor_Fault</code> is off. It always starts with the <b>run</b> phase.</li>
+<li><code>Agitator_Run</code> is on during the run phase only. <code>Resting</code> is on during the rest phase only.</li>
+<li>Each time a run phase finishes, add 1 to <code>Cycle_Count</code> (once per run, not once per scan).</li>
+<li>If <code>Enable</code> drops or <code>Motor_Fault</code> comes on, stop at once: <code>Agitator_Run</code> and <code>Resting</code> off, both timers reset. When the cycle starts again it begins with a <b>full</b> run phase. <code>Cycle_Count</code> keeps its value.</li>
+</ul>
+<p class="note">Scan time is 100 ms.</p>`,
+  tags: [
+    { name: 'Enable', type: 'BOOL', dir: 'in', d: 'Agitation wanted' },
+    { name: 'Motor_Fault', type: 'BOOL', dir: 'in', d: 'Overload / drive fault' },
+    { name: 'Run_Time', type: 'DINT', dir: 'in', d: 'Run phase, ms' },
+    { name: 'Rest_Time', type: 'DINT', dir: 'in', d: 'Rest phase, ms' },
+    { name: 'Agitator_Run', type: 'BOOL', dir: 'out', d: 'Motor starter' },
+    { name: 'Resting', type: 'BOOL', dir: 'out', d: 'In the rest phase' },
+    { name: 'Cycle_Count', type: 'DINT', dir: 'out', d: 'Completed run phases' },
+    { name: 'Run_Tmr', type: 'FBD_TIMER', dir: 'int', d: 'TONR, run phase' },
+    { name: 'Rest_Tmr', type: 'FBD_TIMER', dir: 'int', d: 'TONR, rest phase' }],
+  starter: `Run_Tmr.PRE := Run_Time;\nRun_Tmr.TimerEnable := Enable AND NOT Motor_Fault AND NOT Resting;\nTONR(Run_Tmr);\n`,
+  hints: ['Each timer is enabled only in its own phase, so it resets by itself the scan after the phase ends. When Run_Tmr.DN comes on, set Resting; when Rest_Tmr.DN comes on, clear it.', 'Clear Resting whenever Enable is off or Motor_Fault is on. Otherwise a stop during the rest phase leaves Resting set, and the next start begins with a rest instead of a run.'],
+  solution: `// a stop always returns to the start of the run phase
+IF NOT Enable OR Motor_Fault THEN
+  Resting := 0;
+END_IF;
+
+Run_Tmr.PRE := Run_Time;
+Run_Tmr.TimerEnable := Enable AND NOT Motor_Fault AND NOT Resting;
+TONR(Run_Tmr);
+IF Run_Tmr.DN THEN
+  Resting := 1;
+  Cycle_Count := Cycle_Count + 1;
+END_IF;
+
+Rest_Tmr.PRE := Rest_Time;
+Rest_Tmr.TimerEnable := Enable AND NOT Motor_Fault AND Resting;
+TONR(Rest_Tmr);
+IF Rest_Tmr.DN THEN
+  Resting := 0;
+END_IF;
+
+Agitator_Run := Enable AND NOT Motor_Fault AND NOT Resting;
+`,
+  tests: [
+    { name: 'Two full cycles', dt: 100, steps: [[2, { Run_Time: 2000, Rest_Time: 1000 }], [10, { Enable: true }], [16, {}], [9, {}], [11, {}], [11, {}], [10, {}]] },
+    { name: 'Stop during rest, restart', hidden: true, dt: 100, steps: [[26, { Run_Time: 2000, Rest_Time: 1500, Enable: true }], [5, { Enable: false }], [10, { Enable: true }], [15, {}], [6, {}]] },
+    { name: 'Fault mid-run, then full run', hidden: true, dt: 100, steps: [[15, { Run_Time: 2000, Rest_Time: 1000, Enable: true }], [5, { Motor_Fault: true }], [15, { Motor_Fault: false }], [10, {}], [3, {}]] }]
+},
+{
+  id: 'scale-settle', title: 'Weigh scale settle detection and capture', diff: 'Hard', topics: ['Arrays', 'MOD', 'Filtering', 'Edge detection'],
+  desc: `<p>A bin on a load cell is weighed after filling, but the reading bounces for a while after the gate closes. Decide when the weight has <b>settled</b> and capture it once.</p>
+<ul>
+<li>While <code>Enable</code> is on, store <code>Weight</code> every scan in <code>Buf[0..4]</code>, used as a ring buffer of the <b>last 5 samples</b> (including this scan's).</li>
+<li><code>Stable</code> is on when the buffer holds 5 samples taken since <code>Enable</code> came on <b>and</b> the spread of those 5 (largest − smallest) is <code>&lt;= Tolerance</code>.</li>
+<li>On the scan <code>Stable</code> turns on, set <code>Settled_Wt</code> to the average of the 5 samples and add 1 to <code>Weigh_Count</code>. Both hold until the next time <code>Stable</code> turns on.</li>
+<li>When <code>Enable</code> is off: <code>Stable</code> is off and the buffer counts as empty, so after <code>Enable</code> comes back it needs 5 new samples before it can be stable again. <code>Settled_Wt</code> and <code>Weigh_Count</code> keep their values.</li>
+</ul>`,
+  tags: [
+    { name: 'Enable', type: 'BOOL', dir: 'in', d: 'Weighing active' },
+    { name: 'Weight', type: 'REAL', dir: 'in', d: 'Load cell, kg' },
+    { name: 'Tolerance', type: 'REAL', dir: 'in', d: 'Max spread for stable, kg' },
+    { name: 'Stable', type: 'BOOL', dir: 'out', d: 'Weight has settled' },
+    { name: 'Settled_Wt', type: 'REAL', dir: 'out', d: 'Captured weight, kg' },
+    { name: 'Weigh_Count', type: 'DINT', dir: 'out', d: 'Captures made' },
+    { name: 'Buf', type: 'REAL', dim: 5, dir: 'int', d: 'ARRAY[0..4] OF REAL' },
+    { name: 'Idx', type: 'DINT', dir: 'int', d: 'Next slot to write' },
+    { name: 'Count', type: 'DINT', dir: 'int', d: 'Samples since enable (max 5)' },
+    { name: 'Was_Stable', type: 'BOOL', dir: 'int', d: 'Stable last scan' },
+    { name: 'Lo', type: 'REAL', dir: 'int', d: 'Scratch' },
+    { name: 'Hi', type: 'REAL', dir: 'int', d: 'Scratch' },
+    { name: 'Sum', type: 'REAL', dir: 'int', d: 'Scratch' },
+    { name: 'i', type: 'DINT', dir: 'int', d: 'Loop index' }],
+  starter: `IF Enable THEN\n  Buf[Idx] := Weight;\n  Idx := (Idx + 1) MOD 5;\n  // count samples, find the spread\nELSE\n  // empty the buffer\nEND_IF;\n`,
+  hints: ['Keep a Count of samples since Enable came on, capped at 5, and only test the spread when Count = 5. The array starts full of zeros, so an empty scale would look perfectly stable on the first scan otherwise.', 'The spread has to look at all 5 samples: start Lo and Hi at Buf[0] and loop. Comparing only the newest and oldest samples misses a bounce in the middle. Save Stable into Was_Stable before working it out, so you can catch the rising edge.'],
+  solution: `Was_Stable := Stable;
+Stable := 0;
+
+IF NOT Enable THEN
+  Count := 0;
+  Idx := 0;
+ELSE
+  Buf[Idx] := Weight;
+  Idx := (Idx + 1) MOD 5;
+  IF Count < 5 THEN
+    Count := Count + 1;
+  END_IF;
+
+  IF Count = 5 THEN
+    Lo := Buf[0];
+    Hi := Buf[0];
+    Sum := 0.0;
+    FOR i := 0 TO 4 DO
+      IF Buf[i] < Lo THEN Lo := Buf[i]; END_IF;
+      IF Buf[i] > Hi THEN Hi := Buf[i]; END_IF;
+      Sum := Sum + Buf[i];
+    END_FOR;
+    Stable := (Hi - Lo) <= Tolerance;
+  END_IF;
+END_IF;
+
+// capture once, on the rising edge
+IF Stable AND NOT Was_Stable THEN
+  Settled_Wt := Sum / 5.0;
+  Weigh_Count := Weigh_Count + 1;
+END_IF;
+`,
+  tests: [
+    { name: 'Bounce, then settle', steps: [[1, { Tolerance: 0.5 }], [1, { Enable: true, Weight: 96.0 }], [1, { Weight: 104.0 }], [1, { Weight: 99.0 }], [1, { Weight: 100.5 }], [1, { Weight: 100.0 }], [1, { Weight: 100.25 }], [1, { Weight: 100.0 }], [1, { Weight: 100.25 }], [1, { Weight: 100.0 }], [3, {}]] },
+    { name: 'Empty scale needs 5 samples', hidden: true, steps: [[1, { Tolerance: 0.5, Enable: true, Weight: 0.0 }], [1, {}], [1, {}], [1, {}], [1, {}], [3, {}], [1, { Enable: false }], [1, { Enable: true, Weight: 0.25 }], [3, {}], [1, {}]] },
+    { name: 'Bounce in the middle', hidden: true, steps: [[1, { Tolerance: 1.0, Enable: true, Weight: 50.0 }], [4, {}], [1, { Weight: 53.0 }], [1, { Weight: 50.0 }], [1, { Weight: 50.5 }], [1, { Weight: 50.0 }], [1, {}], [1, {}], [1, { Weight: 60.0 }], [1, { Weight: 75.0 }], [5, { Weight: 75.5 }], [2, {}]] }]
 }
 
 ];
