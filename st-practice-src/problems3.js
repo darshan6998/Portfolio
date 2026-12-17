@@ -1674,6 +1674,175 @@ END_IF;
     { name: 'Bounce, then settle', steps: [[1, { Tolerance: 0.5 }], [1, { Enable: true, Weight: 96.0 }], [1, { Weight: 104.0 }], [1, { Weight: 99.0 }], [1, { Weight: 100.5 }], [1, { Weight: 100.0 }], [1, { Weight: 100.25 }], [1, { Weight: 100.0 }], [1, { Weight: 100.25 }], [1, { Weight: 100.0 }], [3, {}]] },
     { name: 'Empty scale needs 5 samples', hidden: true, steps: [[1, { Tolerance: 0.5, Enable: true, Weight: 0.0 }], [1, {}], [1, {}], [1, {}], [1, {}], [3, {}], [1, { Enable: false }], [1, { Enable: true, Weight: 0.25 }], [3, {}], [1, {}]] },
     { name: 'Bounce in the middle', hidden: true, steps: [[1, { Tolerance: 1.0, Enable: true, Weight: 50.0 }], [4, {}], [1, { Weight: 53.0 }], [1, { Weight: 50.0 }], [1, { Weight: 50.5 }], [1, { Weight: 50.0 }], [1, {}], [1, {}], [1, { Weight: 60.0 }], [1, { Weight: 75.0 }], [5, { Weight: 75.5 }], [2, {}]] }]
+},
+// ---------------- 2026-12-16 ----------------
+{
+  id: 'fan-airflow-proof', title: 'Combustion air fan airflow proof', diff: 'Medium', topics: ['Interlocks', 'Timers', 'Fault codes'],
+  desc: `<p>A furnace combustion air fan has a differential pressure switch, <code>Air_Flow_PS</code>, that proves air is really moving. The burner may only light once airflow is proven, so prove it properly and trip the fan when proof fails.</p>
+<ul>
+<li><code>Fan_Run</code> = <code>Fan_Start</code> AND NOT <code>Proof_Fault</code>.</li>
+<li><code>Air_Proven</code> is on once the fan is running and <code>Air_Flow_PS</code> has been made for <b>1 s without a break</b>. It drops the moment the switch opens or the fan stops. A switch that flutters never proves.</li>
+<li>While the fan is running and airflow is <b>not</b> proven, time it. If airflow is still not proven after <b>5 s</b>, latch <code>Proof_Fault</code> (which stops the fan). The 5 s starts again from zero each time <code>Air_Proven</code> drops.</li>
+<li><code>Fault_Code</code> says why: <b>1</b> = failed to prove (airflow was never proven since this start), <b>2</b> = lost proof (it was proven, then dropped out for 5 s).</li>
+<li><code>Reset_PB</code> clears <code>Proof_Fault</code> and sets <code>Fault_Code</code> to 0, but only while <code>Fan_Start</code> is off, so a reset can never restart the fan by itself.</li>
+</ul>
+<p class="note">Scan time is 100 ms.</p>`,
+  tags: [
+    { name: 'Fan_Start', type: 'BOOL', dir: 'in', d: 'Run request from the burner sequence' },
+    { name: 'Air_Flow_PS', type: 'BOOL', dir: 'in', d: 'Airflow pressure switch, made = flow' },
+    { name: 'Reset_PB', type: 'BOOL', dir: 'in', d: 'Operator reset' },
+    { name: 'Fan_Run', type: 'BOOL', dir: 'out', d: 'Fan starter' },
+    { name: 'Air_Proven', type: 'BOOL', dir: 'out', d: 'Burner permissive' },
+    { name: 'Proof_Fault', type: 'BOOL', dir: 'out', d: 'Latched trip' },
+    { name: 'Fault_Code', type: 'DINT', dir: 'out', d: '0 none, 1 failed to prove, 2 lost proof' },
+    { name: 'Was_Proven', type: 'BOOL', dir: 'int', d: 'Proven at least once since this start' },
+    { name: 'On_Tmr', type: 'FBD_TIMER', dir: 'int', d: 'TONR, 1 s switch on-delay' },
+    { name: 'Prove_Tmr', type: 'FBD_TIMER', dir: 'int', d: 'TONR, 5 s proof timeout' }],
+  starter: `Fan_Run := Fan_Start AND NOT Proof_Fault;\n\nOn_Tmr.PRE := 1000;\nOn_Tmr.TimerEnable := Fan_Run AND Air_Flow_PS;\nTONR(On_Tmr);\n`,
+  hints: ['Enable Prove_Tmr with Fan_Run AND NOT Air_Proven, not with NOT Air_Flow_PS. Then a fluttering switch keeps the timeout running instead of resetting it every time it blips closed.', 'Keep a Was_Proven bit: set it whenever Air_Proven is on, clear it whenever the fan is not running. When the timeout is done, Was_Proven picks code 2 over code 1.'],
+  solution: `IF Reset_PB AND NOT Fan_Start THEN
+  Proof_Fault := 0;
+  Fault_Code := 0;
+END_IF;
+
+Fan_Run := Fan_Start AND NOT Proof_Fault;
+IF NOT Fan_Run THEN
+  Was_Proven := 0;
+END_IF;
+
+// switch must be made for 1 s without a break
+On_Tmr.PRE := 1000;
+On_Tmr.TimerEnable := Fan_Run AND Air_Flow_PS;
+TONR(On_Tmr);
+Air_Proven := On_Tmr.DN;
+IF Air_Proven THEN
+  Was_Proven := 1;
+END_IF;
+
+// proof timeout runs whenever the fan runs unproven
+Prove_Tmr.PRE := 5000;
+Prove_Tmr.TimerEnable := Fan_Run AND NOT Air_Proven;
+TONR(Prove_Tmr);
+IF Prove_Tmr.DN THEN
+  Proof_Fault := 1;
+  IF Was_Proven THEN
+    Fault_Code := 2;
+  ELSE
+    Fault_Code := 1;
+  END_IF;
+END_IF;
+
+Fan_Run := Fan_Start AND NOT Proof_Fault;
+Air_Proven := Air_Proven AND Fan_Run;
+`,
+  tests: [
+    { name: 'Proves, loses airflow, reset', dt: 100, steps: [[3, {}], [5, { Fan_Start: true }], [20, { Air_Flow_PS: true }], [20, { Air_Flow_PS: false }], [40, {}], [5, { Reset_PB: true }], [5, { Reset_PB: false, Fan_Start: false }], [5, { Reset_PB: true }], [5, { Reset_PB: false }]] },
+    { name: 'Fluttering switch never proves', hidden: true, dt: 100, steps: [[1, { Fan_Start: true }], [6, { Air_Flow_PS: true }], [6, { Air_Flow_PS: false }], [6, { Air_Flow_PS: true }], [6, { Air_Flow_PS: false }], [6, { Air_Flow_PS: true }], [6, { Air_Flow_PS: false }], [6, { Air_Flow_PS: true }], [20, { Air_Flow_PS: false }], [5, { Air_Flow_PS: true }], [5, { Reset_PB: true }], [5, { Reset_PB: false, Fan_Start: false }], [5, { Reset_PB: true }], [5, { Reset_PB: false, Fan_Start: true }], [20, {}]] },
+    { name: 'Brief dropout, stop and restart', hidden: true, dt: 100, steps: [[20, { Fan_Start: true, Air_Flow_PS: true }], [20, { Air_Flow_PS: false }], [20, { Air_Flow_PS: true }], [10, { Fan_Start: false }], [5, { Fan_Start: true, Air_Flow_PS: false }], [30, {}], [30, {}]] }]
+},
+{
+  id: 'leak-decay-test', title: 'Pressure decay leak test', diff: 'Hard', topics: ['Sequencing', 'CASE', 'Timers', 'Analog'],
+  desc: `<p>A test station checks valve bodies for leaks: pressurize the part with air, let it settle, then see how much pressure it loses in a fixed time. Build the sequence with <code>CASE Step OF</code>.</p>
+<table class="tt"><tr><th>Step</th><th>What happens</th></tr>
+<tr><td>0 Idle</td><td>Valves closed. A <b>rising edge</b> of <code>Start_PB</code> clears <code>Pass</code>, <code>Fail</code>, <code>Fail_Code</code> and <code>Decay</code>, then goes to 10. Holding Start does not start another test.</td></tr>
+<tr><td>10 Fill</td><td><code>Fill_Valve</code> on. Go to 20 once <code>Pressure &gt;= Test_PSI</code>. If it has not got there <b>5 s</b> after entering step 10, it is a gross leak: <code>Fail</code>, <code>Fail_Code</code> = 1, go to 40.</td></tr>
+<tr><td>20 Settle</td><td>Both valves closed for <b>2 s</b> while the air temperature settles. At the end, store the pressure in <code>P_Start</code> and go to 30.</td></tr>
+<tr><td>30 Test</td><td>Both valves closed for <b>3 s</b>. At the end, <code>Decay := P_Start − Pressure</code>. If <code>Decay &lt;= Max_Decay</code> set <code>Pass</code>, otherwise <code>Fail</code> with <code>Fail_Code</code> = 2. Go to 40.</td></tr>
+<tr><td>40 Vent</td><td><code>Vent_Valve</code> on until <code>Pressure &lt; 1.0</code>, then back to 0.</td></tr>
+</table>
+<ul>
+<li><code>Abort_PB</code> during step 10, 20 or 30: <code>Fail</code>, <code>Fail_Code</code> = 3, go to 40. It does nothing in 0 or 40.</li>
+<li>Each step's time counts from when that step was entered. The results hold in idle until the next start.</li>
+</ul>
+<p class="note">Scan time is 100 ms. Use the one timer <code>Step_Tmr</code> for all three timed steps.</p>`,
+  tags: [
+    { name: 'Start_PB', type: 'BOOL', dir: 'in', d: 'Cycle start' },
+    { name: 'Abort_PB', type: 'BOOL', dir: 'in', d: 'Abort test' },
+    { name: 'Pressure', type: 'REAL', dir: 'in', d: 'Part pressure, psi' },
+    { name: 'Test_PSI', type: 'REAL', dir: 'in', d: 'Fill target, psi' },
+    { name: 'Max_Decay', type: 'REAL', dir: 'in', d: 'Allowed loss over the test, psi' },
+    { name: 'Step', type: 'DINT', dir: 'out', d: '0, 10, 20, 30, 40' },
+    { name: 'Fill_Valve', type: 'BOOL', dir: 'out', d: 'Supply solenoid' },
+    { name: 'Vent_Valve', type: 'BOOL', dir: 'out', d: 'Exhaust solenoid' },
+    { name: 'Pass', type: 'BOOL', dir: 'out', d: 'Good part' },
+    { name: 'Fail', type: 'BOOL', dir: 'out', d: 'Reject' },
+    { name: 'Fail_Code', type: 'DINT', dir: 'out', d: '1 no fill, 2 decay, 3 abort' },
+    { name: 'Decay', type: 'REAL', dir: 'out', d: 'Measured loss, psi' },
+    { name: 'P_Start', type: 'REAL', dir: 'int', d: 'Pressure at end of settle' },
+    { name: 'Start_Edge', type: 'BOOL', dir: 'int', d: 'One-scan start pulse' },
+    { name: 'Start_Prev', type: 'BOOL', dir: 'int', d: 'Edge memory' },
+    { name: 'Last_Step', type: 'DINT', dir: 'int', d: 'Step on the previous scan' },
+    { name: 'Step_Tmr', type: 'FBD_TIMER', dir: 'int', d: 'TONR, step timer' }],
+  starter: `CASE Step OF\n  0: // idle\n    ;\n  10: // fill\n    ;\nEND_CASE;\n\nFill_Valve := Step = 10;\nVent_Valve := Step = 40;\n`,
+  hints: ['One timer for every step: set its PRE from Step, and enable it with (Step = Last_Step) AND (Step = 10 OR Step = 20 OR Step = 30). Save Last_Step after the TONR call, so the enable is FALSE for one scan after each step change and the timer resets.', 'Capture P_Start at the end of the settle, not when the fill finishes. The pressure always drops a little while the air cools, and that drop is not a leak.'],
+  solution: `Start_Edge := Start_PB AND NOT Start_Prev;
+Start_Prev := Start_PB;
+
+// one step timer, reset on every step change
+IF Step = 10 THEN
+  Step_Tmr.PRE := 5000;
+ELSIF Step = 20 THEN
+  Step_Tmr.PRE := 2000;
+ELSE
+  Step_Tmr.PRE := 3000;
+END_IF;
+Step_Tmr.TimerEnable := (Step = Last_Step) AND (Step = 10 OR Step = 20 OR Step = 30);
+TONR(Step_Tmr);
+Last_Step := Step;
+
+CASE Step OF
+  0: // idle
+    IF Start_Edge THEN
+      Pass := 0;
+      Fail := 0;
+      Fail_Code := 0;
+      Decay := 0.0;
+      Step := 10;
+    END_IF;
+  10: // fill
+    IF Pressure >= Test_PSI THEN
+      Step := 20;
+    ELSIF Step_Tmr.DN THEN
+      Fail := 1;
+      Fail_Code := 1;
+      Step := 40;
+    END_IF;
+  20: // settle
+    IF Step_Tmr.DN THEN
+      P_Start := Pressure;
+      Step := 30;
+    END_IF;
+  30: // measure
+    IF Step_Tmr.DN THEN
+      Decay := P_Start - Pressure;
+      IF Decay <= Max_Decay THEN
+        Pass := 1;
+      ELSE
+        Fail := 1;
+        Fail_Code := 2;
+      END_IF;
+      Step := 40;
+    END_IF;
+  40: // vent
+    IF Pressure < 1.0 THEN
+      Step := 0;
+    END_IF;
+END_CASE;
+
+IF Abort_PB AND (Step = 10 OR Step = 20 OR Step = 30) THEN
+  Fail := 1;
+  Fail_Code := 3;
+  Step := 40;
+END_IF;
+
+Fill_Valve := Step = 10;
+Vent_Valve := Step = 40;
+`,
+  tests: [
+    { name: 'Good part passes', dt: 100, steps: [[2, { Test_PSI: 50.0, Max_Decay: 1.0, Pressure: 0.0 }], [1, { Start_PB: true }], [10, { Start_PB: false }], [10, { Pressure: 50.5 }], [20, { Pressure: 50.0 }], [10, { Pressure: 49.5 }], [20, {}], [5, { Pressure: 0.0 }]] },
+    { name: 'Leaky part fails', dt: 100, steps: [[2, { Test_PSI: 50.0, Max_Decay: 1.0, Pressure: 0.0 }], [1, { Start_PB: true }], [10, { Start_PB: false }], [10, { Pressure: 51.0 }], [20, { Pressure: 50.0 }], [10, { Pressure: 49.0 }], [20, { Pressure: 47.5 }], [5, { Pressure: 0.5 }]] },
+    { name: 'Settling drop is not a leak, held Start', hidden: true, dt: 100, steps: [[2, { Test_PSI: 50.0, Max_Decay: 1.0, Pressure: 0.0 }], [1, { Start_PB: true }], [10, {}], [5, { Pressure: 52.0 }], [10, { Pressure: 49.0 }], [12, {}], [15, { Pressure: 48.75 }], [20, {}], [10, { Pressure: 0.0 }], [1, { Start_PB: false }], [1, { Start_PB: true }], [5, {}]] },
+    { name: 'No fill, vent, then abort in settle', hidden: true, dt: 100, steps: [[2, { Test_PSI: 60.0, Max_Decay: 0.5, Pressure: 0.0 }], [1, { Start_PB: true }], [20, { Start_PB: false, Pressure: 20.0 }], [20, {}], [20, {}], [5, { Pressure: 0.0 }], [1, { Start_PB: true }], [5, { Start_PB: false, Pressure: 60.0 }], [5, { Abort_PB: true }], [5, { Abort_PB: false }], [5, { Pressure: 0.25 }], [5, { Abort_PB: true }]] }]
 }
 
 ];
