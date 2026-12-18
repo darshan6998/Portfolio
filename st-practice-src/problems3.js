@@ -3,6 +3,8 @@
 const g = (n) => 32768 | (n ^ (n >> 1));
 // ASCII string to a 16-byte SINT buffer (zero padded), for the barcode tests
 const bc = (s) => { const a = new Array(16).fill(0); for (let k = 0; k < s.length && k < 16; k++) a[k] = s.charCodeAt(k); return a; };
+// n press strokes (one scan on, one scan off), for the die life tests
+const strokes = (n) => [].concat(...Array.from({ length: n }, () => [[1, { Press_Cycle: true }], [1, { Press_Cycle: false }]]));
 const NEW = [
 // ---------------- 2026-11-26 ----------------
 {
@@ -1843,6 +1845,76 @@ Vent_Valve := Step = 40;
     { name: 'Leaky part fails', dt: 100, steps: [[2, { Test_PSI: 50.0, Max_Decay: 1.0, Pressure: 0.0 }], [1, { Start_PB: true }], [10, { Start_PB: false }], [10, { Pressure: 51.0 }], [20, { Pressure: 50.0 }], [10, { Pressure: 49.0 }], [20, { Pressure: 47.5 }], [5, { Pressure: 0.5 }]] },
     { name: 'Settling drop is not a leak, held Start', hidden: true, dt: 100, steps: [[2, { Test_PSI: 50.0, Max_Decay: 1.0, Pressure: 0.0 }], [1, { Start_PB: true }], [10, {}], [5, { Pressure: 52.0 }], [10, { Pressure: 49.0 }], [12, {}], [15, { Pressure: 48.75 }], [20, {}], [10, { Pressure: 0.0 }], [1, { Start_PB: false }], [1, { Start_PB: true }], [5, {}]] },
     { name: 'No fill, vent, then abort in settle', hidden: true, dt: 100, steps: [[2, { Test_PSI: 60.0, Max_Decay: 0.5, Pressure: 0.0 }], [1, { Start_PB: true }], [20, { Start_PB: false, Pressure: 20.0 }], [20, {}], [20, {}], [5, { Pressure: 0.0 }], [1, { Start_PB: true }], [5, { Start_PB: false, Pressure: 60.0 }], [5, { Abort_PB: true }], [5, { Abort_PB: false }], [5, { Pressure: 0.25 }], [5, { Abort_PB: true }]] }]
+},
+// ---------------- 2026-12-17 ----------------
+{
+  id: 'tool-life-counter', title: 'Press die life counter with warning', diff: 'Easy', topics: ['Counters', 'Production tracking', 'Edge detection'],
+  desc: `<p>A stamping press wears out its die after a set number of strokes. Track the die's life so maintenance can change it before it starts making scrap. Do this every scan, in this order:</p>
+<ol>
+<li><b>Die change:</b> while <code>Die_Change_PB</code> is on, set <code>Stroke_Count</code> to 0.</li>
+<li><b>Count:</b> on each <b>rising edge</b> of <code>Press_Cycle</code>, add 1 to <code>Stroke_Count</code> and to <code>Total_Strokes</code>. A stroke held on for several scans counts once. <code>Total_Strokes</code> is the press's lifetime count: a die change never clears it.</li>
+<li><b>Remaining:</b> <code>Remaining</code> = <code>Die_Life</code> − <code>Stroke_Count</code>, but never below 0.</li>
+<li><b>Expired:</b> <code>Die_Expired</code> is TRUE when <code>Die_Life</code> &gt; 0 and <code>Stroke_Count</code> has reached <code>Die_Life</code> (at exactly <code>Die_Life</code> strokes it is expired).</li>
+<li><b>Warning:</b> <code>Die_Warn</code> is TRUE when <code>Die_Life</code> &gt; 0, the die is not expired, and <code>Remaining</code> ≤ <code>Warn_Strokes</code>.</li>
+<li><code>Press_Permit</code> = NOT <code>Die_Expired</code>.</li>
+</ol>
+<p class="note">A <code>Die_Life</code> of 0 means no limit has been entered: never warn or expire. Maintenance may change <code>Die_Life</code> at any time, even below the current count.</p>`,
+  tags: [
+    { name: 'Press_Cycle', type: 'BOOL', dir: 'in', d: 'On once per stroke (top-of-stroke switch)' },
+    { name: 'Die_Change_PB', type: 'BOOL', dir: 'in', d: 'New die fitted' },
+    { name: 'Die_Life', type: 'DINT', dir: 'in', d: 'Strokes the die is good for (0 = no limit)' },
+    { name: 'Warn_Strokes', type: 'DINT', dir: 'in', d: 'Warn this many strokes before the end' },
+    { name: 'Stroke_Count', type: 'DINT', dir: 'out', d: 'Strokes on this die' },
+    { name: 'Total_Strokes', type: 'DINT', dir: 'out', d: 'Lifetime press strokes' },
+    { name: 'Remaining', type: 'DINT', dir: 'out', d: 'Strokes left, never negative' },
+    { name: 'Die_Warn', type: 'BOOL', dir: 'out', d: 'Change the die soon' },
+    { name: 'Die_Expired', type: 'BOOL', dir: 'out', d: 'Die life used up' },
+    { name: 'Press_Permit', type: 'BOOL', dir: 'out', d: 'Press may cycle' },
+    { name: 'Cycle_Prev', type: 'BOOL', dir: 'int', d: 'Press_Cycle last scan' }],
+  starter: `IF Die_Change_PB THEN\n  Stroke_Count := 0;\nEND_IF;\n\n// count strokes on the rising edge of Press_Cycle\n\n// remaining, expired, warning, permit\n`,
+  hints: ['Compare Press_Cycle with Cycle_Prev for the edge, and copy Press_Cycle into Cycle_Prev every scan, outside the IF.', 'Logix ST has no MAX, so clamp Remaining with an IF after the subtraction. Put Die_Life &gt; 0 in both the expired and the warning lines.'],
+  solution: `IF Die_Change_PB THEN\n  Stroke_Count := 0;\nEND_IF;\n\nIF Press_Cycle AND NOT Cycle_Prev THEN\n  Stroke_Count := Stroke_Count + 1;\n  Total_Strokes := Total_Strokes + 1;\nEND_IF;\nCycle_Prev := Press_Cycle;\n\nRemaining := Die_Life - Stroke_Count;\nIF Remaining < 0 THEN\n  Remaining := 0;\nEND_IF;\n\nDie_Expired := (Die_Life > 0) AND (Stroke_Count >= Die_Life);\nDie_Warn := (Die_Life > 0) AND NOT Die_Expired AND (Remaining <= Warn_Strokes);\nPress_Permit := NOT Die_Expired;\n`,
+  tests: [
+    { name: 'Wear out a die, then change it', steps: [[1, { Die_Life: 10, Warn_Strokes: 3 }], ...strokes(6), ...strokes(1), ...strokes(2), ...strokes(1), ...strokes(1), [1, { Die_Change_PB: true }], [1, { Die_Change_PB: false }], ...strokes(2)] },
+    { name: 'Held stroke, no limit set, limit lowered and raised', hidden: true, steps: [[1, { Die_Life: 0, Warn_Strokes: 3 }], [10, { Press_Cycle: true }], [3, { Press_Cycle: false }], ...strokes(5), [1, { Die_Life: 5 }], [1, { Die_Life: 6 }], [1, { Die_Life: 20 }], [1, { Die_Life: 8 }], [1, { Die_Change_PB: true }], [1, { Die_Change_PB: false }]] },
+    { name: 'Warning and expiry boundaries', hidden: true, steps: [[1, { Die_Life: 5, Warn_Strokes: 2 }], ...strokes(2), ...strokes(1), ...strokes(1), ...strokes(1), [1, { Warn_Strokes: 0 }], [1, { Die_Life: 6 }]] }]
+},
+{
+  id: 'fuel-air-cross-limit', title: 'Fuel / air cross-limiting (combustion ratio)', diff: 'Medium', topics: ['Process control', 'Furnaces', 'REAL math', 'Interlocks'],
+  desc: `<p>A furnace burner gets its fuel and air setpoints from one <code>Firing_Demand</code> (0–100 %). If both just followed demand, a fast load change would leave the burner fuel-rich for a moment, which makes soot and CO. <b>Cross-limiting</b> fixes that: air leads on the way up and fuel leads on the way down. Every scan:</p>
+<ol>
+<li>Clamp <code>Firing_Demand</code> to 0.0–100.0 and use the clamped value (call it Demand) below.</li>
+<li><code>Ratio_Fault</code> is TRUE when <code>Air_Ratio</code> &lt; 0.5. Check it every scan, burner on or off.</li>
+<li>If <code>Burner_On</code> is FALSE: <code>Fuel_SP</code> = 0.0, <code>Air_SP</code> = 0.0.</li>
+<li>Else if <code>Ratio_Fault</code>: <code>Fuel_SP</code> = 0.0 and <code>Air_SP</code> = 100.0 (shut the fuel, purge with full air).</li>
+<li>Otherwise:
+<ul>
+<li><code>Air_SP</code> = <code>Air_Ratio</code> × the <b>larger</b> of Demand and <code>Fuel_PV</code>, clamped to at most 100.0. Air never drops below what the fuel actually flowing needs.</li>
+<li><code>Fuel_SP</code> = the <b>smaller</b> of Demand and <code>Air_PV</code> / <code>Air_Ratio</code>, and never below 0.0. Fuel never rises past what the air actually flowing can burn.</li>
+</ul></li>
+<li><code>Fuel_Limited</code> is TRUE when the burner is on, there is no ratio fault, and <code>Air_PV</code> / <code>Air_Ratio</code> &lt; Demand (fuel is being held back by the air).</li>
+</ol>
+<p class="note">All flows are in % of their range. With <code>Air_Ratio</code> = 1.25, 40 % fuel needs 50 % air.</p>`,
+  tags: [
+    { name: 'Burner_On', type: 'BOOL', dir: 'in', d: 'Flame proven, modulating' },
+    { name: 'Firing_Demand', type: 'REAL', dir: 'in', d: 'From the temperature loop, %' },
+    { name: 'Fuel_PV', type: 'REAL', dir: 'in', d: 'Measured fuel flow, %' },
+    { name: 'Air_PV', type: 'REAL', dir: 'in', d: 'Measured air flow, %' },
+    { name: 'Air_Ratio', type: 'REAL', dir: 'in', d: 'Air % per fuel % (about 1.1–1.4)' },
+    { name: 'Fuel_SP', type: 'REAL', dir: 'out', d: 'Fuel flow setpoint, %' },
+    { name: 'Air_SP', type: 'REAL', dir: 'out', d: 'Air flow setpoint, %' },
+    { name: 'Fuel_Limited', type: 'BOOL', dir: 'out', d: 'Fuel held back by air' },
+    { name: 'Ratio_Fault', type: 'BOOL', dir: 'out', d: 'Air_Ratio not valid' },
+    { name: 'Dem', type: 'REAL', dir: 'int', d: 'Clamped demand' },
+    { name: 'Air_Base', type: 'REAL', dir: 'int', d: 'Larger of demand and fuel flow' },
+    { name: 'Fuel_Max', type: 'REAL', dir: 'int', d: 'Fuel the measured air can burn' }],
+  starter: `Dem := Firing_Demand;\n// clamp Dem to 0..100\n\nRatio_Fault := Air_Ratio < 0.5;\n\nIF NOT Burner_On THEN\n  Fuel_SP := 0.0;\n  Air_SP := 0.0;\nELSIF Ratio_Fault THEN\n  // safe state\nELSE\n  // cross-limits\nEND_IF;\n`,
+  hints: ['Logix ST has no MIN or MAX. Copy one value into Air_Base, then overwrite it with an IF if the other is larger. Do the same for the fuel side with Fuel_Max.', 'The air side looks at the measured fuel flow (Fuel_PV) and the fuel side looks at the measured air flow (Air_PV). Divide only once Ratio_Fault has ruled out a ratio of 0.'],
+  solution: `Dem := Firing_Demand;\nIF Dem > 100.0 THEN\n  Dem := 100.0;\nELSIF Dem < 0.0 THEN\n  Dem := 0.0;\nEND_IF;\n\nRatio_Fault := Air_Ratio < 0.5;\nFuel_Limited := 0;\n\nIF NOT Burner_On THEN\n  Fuel_SP := 0.0;\n  Air_SP := 0.0;\nELSIF Ratio_Fault THEN\n  Fuel_SP := 0.0;\n  Air_SP := 100.0;\nELSE\n  // air leads on the way up: never less than the fuel actually flowing needs\n  Air_Base := Dem;\n  IF Fuel_PV > Air_Base THEN\n    Air_Base := Fuel_PV;\n  END_IF;\n  Air_SP := Air_Base * Air_Ratio;\n  IF Air_SP > 100.0 THEN\n    Air_SP := 100.0;\n  END_IF;\n\n  // fuel leads on the way down: never more than the air actually flowing can burn\n  Fuel_Max := Air_PV / Air_Ratio;\n  IF Fuel_Max < Dem THEN\n    Fuel_SP := Fuel_Max;\n    Fuel_Limited := 1;\n  ELSE\n    Fuel_SP := Dem;\n  END_IF;\n  IF Fuel_SP < 0.0 THEN\n    Fuel_SP := 0.0;\n  END_IF;\nEND_IF;\n`,
+  tests: [
+    { name: 'Load up, then load down', steps: [[1, { Burner_On: true, Air_Ratio: 1.25, Firing_Demand: 50.0, Fuel_PV: 50.0, Air_PV: 62.5 }], [1, { Firing_Demand: 70.0 }], [1, { Air_PV: 75.0 }], [1, { Air_PV: 87.5 }], [1, { Fuel_PV: 70.0 }], [1, { Firing_Demand: 40.0 }], [1, { Fuel_PV: 40.0 }], [1, { Air_PV: 50.0 }]] },
+    { name: 'Clamps: demand out of range, air at 100 %, bad air reading', hidden: true, steps: [[1, { Burner_On: true, Air_Ratio: 1.25, Firing_Demand: 90.0, Fuel_PV: 90.0, Air_PV: 100.0 }], [1, { Firing_Demand: 120.0 }], [1, { Firing_Demand: -5.0, Fuel_PV: 10.0 }], [1, { Fuel_PV: 0.0 }], [1, { Firing_Demand: 30.0, Air_PV: -2.5 }]] },
+    { name: 'Ratio fault and burner off', hidden: true, steps: [[1, { Burner_On: false, Air_Ratio: 1.25, Firing_Demand: 60.0, Fuel_PV: 0.0, Air_PV: 0.0 }], [1, { Burner_On: true, Air_Ratio: 0.0, Air_PV: 50.0 }], [1, { Burner_On: false }], [1, { Burner_On: true, Air_Ratio: 2.0 }], [1, { Air_PV: 100.0, Fuel_PV: 60.0 }]] }]
 }
 
 ];
