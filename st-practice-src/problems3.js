@@ -1915,6 +1915,84 @@ Vent_Valve := Step = 40;
     { name: 'Load up, then load down', steps: [[1, { Burner_On: true, Air_Ratio: 1.25, Firing_Demand: 50.0, Fuel_PV: 50.0, Air_PV: 62.5 }], [1, { Firing_Demand: 70.0 }], [1, { Air_PV: 75.0 }], [1, { Air_PV: 87.5 }], [1, { Fuel_PV: 70.0 }], [1, { Firing_Demand: 40.0 }], [1, { Fuel_PV: 40.0 }], [1, { Air_PV: 50.0 }]] },
     { name: 'Clamps: demand out of range, air at 100 %, bad air reading', hidden: true, steps: [[1, { Burner_On: true, Air_Ratio: 1.25, Firing_Demand: 90.0, Fuel_PV: 90.0, Air_PV: 100.0 }], [1, { Firing_Demand: 120.0 }], [1, { Firing_Demand: -5.0, Fuel_PV: 10.0 }], [1, { Fuel_PV: 0.0 }], [1, { Firing_Demand: 30.0, Air_PV: -2.5 }]] },
     { name: 'Ratio fault and burner off', hidden: true, steps: [[1, { Burner_On: false, Air_Ratio: 1.25, Firing_Demand: 60.0, Fuel_PV: 0.0, Air_PV: 0.0 }], [1, { Burner_On: true, Air_Ratio: 0.0, Air_PV: 50.0 }], [1, { Burner_On: false }], [1, { Burner_On: true, Air_Ratio: 2.0 }], [1, { Air_PV: 100.0, Fuel_PV: 60.0 }]] }]
+},
+// ---------------- 2026-12-18 ----------------
+{
+  id: 'screw-jam-amps', title: 'Screw conveyor jam trip from motor amps (inrush blanking)', diff: 'Medium', topics: ['Interlocks', 'Timers', 'Alarms', 'REAL math'],
+  desc: `<p>A screw conveyor feeding a furnace charger has no motion sensor, so a jam is detected from motor current. The catch: every start draws 5–6× full-load amps for a moment, and that inrush must not look like a jam. Every scan:</p>
+<ol>
+<li><code>Load_Pct</code> = <code>Motor_Amps</code> / <code>FLA</code> × 100.0. If <code>FLA</code> is 0 or less (not entered yet), <code>Load_Pct</code> = 0.0.</li>
+<li><code>Reset_PB</code> clears <code>Jam_Trip</code>, but <b>only while <code>Run_Cmd</code> is off</b>. A reset with the run command still on is refused, so the screw can't restart straight into the jam.</li>
+<li><code>Motor_Run</code> = <code>Run_Cmd</code> AND NOT <code>Jam_Trip</code>.</li>
+<li><b>Inrush blanking:</b> <code>Inrush_Tmr</code> times for <b>2 s</b> while <code>Motor_Run</code> is on and resets when it is off. Until it is done, the amps are ignored. Every start gets a fresh 2 s.</li>
+<li><b>Jam:</b> once blanking is done, if <code>Load_Pct</code> is <b>150 % or more continuously for 1.5 s</b> (<code>Jam_Tmr</code>), latch <code>Jam_Trip</code>. A spike that drops back below 150 % before 1.5 s does not trip, and the next spike times from zero.</li>
+<li><code>High_Amps_Warn</code> = blanking done AND <code>Load_Pct</code> ≥ 110 %.</li>
+</ol>
+<p class="note">Scan time is 100 ms. With <code>FLA</code> = 20 A, 30 A is 150 %.</p>`,
+  tags: [
+    { name: 'Run_Cmd', type: 'BOOL', dir: 'in', d: 'Run request from the sequence' },
+    { name: 'Motor_Amps', type: 'REAL', dir: 'in', d: 'Motor current from the drive / CT, A' },
+    { name: 'FLA', type: 'REAL', dir: 'in', d: 'Motor full-load amps (nameplate)' },
+    { name: 'Reset_PB', type: 'BOOL', dir: 'in', d: 'Jam reset' },
+    { name: 'Motor_Run', type: 'BOOL', dir: 'out', d: 'Motor contactor' },
+    { name: 'Jam_Trip', type: 'BOOL', dir: 'out', d: 'Latched jam trip' },
+    { name: 'High_Amps_Warn', type: 'BOOL', dir: 'out', d: 'Running heavy (≥ 110 %)' },
+    { name: 'Load_Pct', type: 'REAL', dir: 'out', d: 'Motor load, % of FLA' },
+    { name: 'Inrush_Tmr', type: 'FBD_TIMER', dir: 'int', d: 'TONR, 2000 ms blanking' },
+    { name: 'Jam_Tmr', type: 'FBD_TIMER', dir: 'int', d: 'TONR, 1500 ms jam delay' }],
+  starter: `IF FLA > 0.0 THEN\n  Load_Pct := Motor_Amps / FLA * 100.0;\nELSE\n  Load_Pct := 0.0;\nEND_IF;\n\n// reset (only with Run_Cmd off), then Motor_Run\n\n// inrush blanking timer\n\n// jam timer and latch, warning\n`,
+  hints: ['Enable Inrush_Tmr with Motor_Run. TONR resets when its enable drops, so every stop-start (including the one after a jam reset) gets a fresh blanking period for free.', 'Enable Jam_Tmr with Inrush_Tmr.DN AND (Load_Pct &gt;= 150.0). Because the enable drops the moment the amps fall back, a short spike resets it, which is exactly the "continuously" in the spec.'],
+  solution: `IF FLA > 0.0 THEN\n  Load_Pct := Motor_Amps / FLA * 100.0;\nELSE\n  Load_Pct := 0.0;\nEND_IF;\n\n// a reset is only accepted with the run command off\nIF Reset_PB AND NOT Run_Cmd THEN\n  Jam_Trip := 0;\nEND_IF;\n\nMotor_Run := Run_Cmd AND NOT Jam_Trip;\n\n// ignore the starting inrush\nInrush_Tmr.PRE := 2000;\nInrush_Tmr.TimerEnable := Motor_Run;\nTONR(Inrush_Tmr);\n\n// sustained overload after blanking = jam\nJam_Tmr.PRE := 1500;\nJam_Tmr.TimerEnable := Inrush_Tmr.DN AND (Load_Pct >= 150.0);\nTONR(Jam_Tmr);\nIF Jam_Tmr.DN THEN\n  Jam_Trip := 1;\nEND_IF;\n\nHigh_Amps_Warn := Inrush_Tmr.DN AND (Load_Pct >= 110.0);\n`,
+  tests: [
+    { name: 'Start inrush, heavy running, jam, reset', dt: 100, steps: [[2, { FLA: 20.0, Motor_Amps: 0.0 }], [1, { Run_Cmd: true, Motor_Amps: 110.0 }], [17, {}], [10, { Motor_Amps: 18.0 }], [10, { Motor_Amps: 23.0 }], [8, { Motor_Amps: 35.0 }], [15, {}], [5, { Reset_PB: true }], [5, { Reset_PB: false, Run_Cmd: false, Motor_Amps: 0.0 }], [3, { Reset_PB: true }], [5, { Reset_PB: false }]] },
+    { name: 'Short spikes do not trip, FLA not entered', hidden: true, dt: 100, steps: [[2, { FLA: 20.0, Motor_Amps: 18.0 }], [1, { Run_Cmd: true }], [30, {}], [10, { Motor_Amps: 32.0 }], [5, { Motor_Amps: 20.0 }], [10, { Motor_Amps: 40.0 }], [5, { Motor_Amps: 18.0 }], [10, { Motor_Amps: 31.0 }], [5, { FLA: 0.0, Motor_Amps: 50.0 }], [20, {}]] },
+    { name: 'Every restart is blanked', hidden: true, dt: 100, steps: [[2, { FLA: 20.0, Motor_Amps: 0.0 }], [1, { Run_Cmd: true, Motor_Amps: 18.0 }], [30, {}], [5, { Run_Cmd: false, Motor_Amps: 0.0 }], [1, { Run_Cmd: true, Motor_Amps: 120.0 }], [17, {}], [10, { Motor_Amps: 19.0 }], [10, { Motor_Amps: 31.0 }], [12, {}], [5, { Run_Cmd: false, Reset_PB: true, Motor_Amps: 0.0 }], [1, { Reset_PB: false, Run_Cmd: true, Motor_Amps: 110.0 }], [12, {}]] }]
+},
+{
+  id: 'cip-sequence', title: 'Clean-in-place (CIP) sequence with temperature hold', diff: 'Hard', topics: ['Sequencing', 'CASE', 'Timers', 'Process control', 'Alarms'],
+  desc: `<p>A process skid is cleaned in place: rinse, hot caustic wash, rinse, drain. The caustic only counts once it is hot, so the wash time must be <b>4 s of continuous time at temperature</b>. Use <code>Step</code> as the state:</p>
+<div class="scroll"><table class="tt"><tr><th>Step</th><th>Phase</th><th>Outputs on</th><th>Moves on when</th></tr>
+<tr><td>0</td><td>Idle</td><td>none</td><td>rising edge of <code>Start_PB</code>, and <code>CIP_Fault</code> is off → 10. Clear <code>CIP_Done</code>.</td></tr>
+<tr><td>10</td><td>Pre-rinse</td><td>Supply_Pump, Rinse_Valve</td><td>3 s (<code>Rinse_Tmr</code>) → 20</td></tr>
+<tr><td>20</td><td>Caustic heat-up</td><td>Supply_Pump, Caustic_Valve, Heater</td><td><code>Return_Temp</code> ≥ 75.0 → 30</td></tr>
+<tr><td>30</td><td>Caustic hold</td><td>Supply_Pump, Caustic_Valve, Heater only while <code>Return_Temp</code> &lt; 78.0</td><td>4 s (<code>Hold_Tmr</code>) → 40. But if <code>Return_Temp</code> drops <b>below 70.0</b>, go back to 20: the hold starts again from zero when it is hot again.</td></tr>
+<tr><td>40</td><td>Final rinse</td><td>Supply_Pump, Rinse_Valve</td><td>3 s (<code>Final_Tmr</code>) → 50</td></tr>
+<tr><td>50</td><td>Drain</td><td>Drain_Valve</td><td>2 s (<code>Drain_Tmr</code>) → 0 and set <code>CIP_Done</code></td></tr></table></div>
+<ul>
+<li><b>Flow fault:</b> in steps 10–40 the pump is running, so if <code>Flow_OK</code> is off for <b>1 s</b> continuously (<code>Flow_Tmr</code>), latch <code>CIP_Fault</code> and go to step 0. A shorter flow dip is ignored. Flow is not checked in Idle or Drain.</li>
+<li><code>Reset_PB</code> clears <code>CIP_Fault</code>. A start is refused while the fault is latched.</li>
+<li><code>Stop_PB</code> sends the sequence to step 0 at any time (no fault, no done).</li>
+<li>Move at most one step per scan. <code>CIP_Done</code> stays on until the next start.</li>
+</ul>
+<p class="note">Scan time is 100 ms. A dip to 72 °C in the hold does not restart it (that is between 70 and 75), it just turns the heater on.</p>`,
+  tags: [
+    { name: 'Start_PB', type: 'BOOL', dir: 'in', d: 'Start CIP' },
+    { name: 'Stop_PB', type: 'BOOL', dir: 'in', d: 'Abort to idle' },
+    { name: 'Reset_PB', type: 'BOOL', dir: 'in', d: 'Fault reset' },
+    { name: 'Flow_OK', type: 'BOOL', dir: 'in', d: 'Supply flow switch' },
+    { name: 'Return_Temp', type: 'REAL', dir: 'in', d: 'CIP return temperature, °C' },
+    { name: 'Step', type: 'DINT', dir: 'out', d: '0, 10, 20, 30, 40, 50' },
+    { name: 'Supply_Pump', type: 'BOOL', dir: 'out', d: 'CIP supply pump' },
+    { name: 'Rinse_Valve', type: 'BOOL', dir: 'out', d: 'Rinse water valve' },
+    { name: 'Caustic_Valve', type: 'BOOL', dir: 'out', d: 'Caustic tank valve' },
+    { name: 'Heater', type: 'BOOL', dir: 'out', d: 'CIP heat exchanger steam' },
+    { name: 'Drain_Valve', type: 'BOOL', dir: 'out', d: 'Drain to sewer' },
+    { name: 'CIP_Done', type: 'BOOL', dir: 'out', d: 'Last cycle completed' },
+    { name: 'CIP_Fault', type: 'BOOL', dir: 'out', d: 'Latched flow fault' },
+    { name: 'Start_Prev', type: 'BOOL', dir: 'int', d: 'Start_PB last scan' },
+    { name: 'Rinse_Tmr', type: 'FBD_TIMER', dir: 'int', d: 'TONR, 3000 ms' },
+    { name: 'Hold_Tmr', type: 'FBD_TIMER', dir: 'int', d: 'TONR, 4000 ms' },
+    { name: 'Final_Tmr', type: 'FBD_TIMER', dir: 'int', d: 'TONR, 3000 ms' },
+    { name: 'Drain_Tmr', type: 'FBD_TIMER', dir: 'int', d: 'TONR, 2000 ms' },
+    { name: 'Flow_Tmr', type: 'FBD_TIMER', dir: 'int', d: 'TONR, 1000 ms' }],
+  starter: `IF Start_PB AND NOT Start_Prev AND Step = 0 AND NOT CIP_Fault THEN\n  CIP_Done := 0;\n  Step := 10;\nEND_IF;\nStart_Prev := Start_PB;\n\n// one TONR per timed step, enabled by Step = n\nRinse_Tmr.PRE := 3000;\nRinse_Tmr.TimerEnable := Step = 10;\nTONR(Rinse_Tmr);\n\nCASE Step OF\n  10: IF Rinse_Tmr.DN THEN Step := 20; END_IF;\n  // 20, 30, 40, 50\nEND_CASE;\n\n// flow fault, stop, outputs from Step\n`,
+  hints: ['Call every TONR before the CASE with TimerEnable := (Step = n). Each timer then runs only in its own step and resets the moment the step changes, so going 30 → 20 → 30 restarts the hold by itself.', 'In step 30 test the cold condition first (Return_Temp &lt; 70.0 → 20), then Hold_Tmr.DN. Work the outputs out at the end from Step alone, so every output drops on the same scan the step changes, including after a fault or a stop.'],
+  solution: `// start on the rising edge, only from idle with no fault\nIF Start_PB AND NOT Start_Prev AND Step = 0 AND NOT CIP_Fault THEN\n  CIP_Done := 0;\n  Step := 10;\nEND_IF;\nStart_Prev := Start_PB;\n\nIF Reset_PB THEN\n  CIP_Fault := 0;\nEND_IF;\n\n// step timers: each one runs only in its own step\nRinse_Tmr.PRE := 3000;\nRinse_Tmr.TimerEnable := Step = 10;\nTONR(Rinse_Tmr);\nHold_Tmr.PRE := 4000;\nHold_Tmr.TimerEnable := Step = 30;\nTONR(Hold_Tmr);\nFinal_Tmr.PRE := 3000;\nFinal_Tmr.TimerEnable := Step = 40;\nTONR(Final_Tmr);\nDrain_Tmr.PRE := 2000;\nDrain_Tmr.TimerEnable := Step = 50;\nTONR(Drain_Tmr);\n\n// no flow while the pump should be running\nFlow_Tmr.PRE := 1000;\nFlow_Tmr.TimerEnable := (Step >= 10) AND (Step <= 40) AND NOT Flow_OK;\nTONR(Flow_Tmr);\n\nCASE Step OF\n  10: IF Rinse_Tmr.DN THEN\n        Step := 20;\n      END_IF;\n  20: IF Return_Temp >= 75.0 THEN\n        Step := 30;\n      END_IF;\n  30: IF Return_Temp < 70.0 THEN\n        Step := 20;\n      ELSIF Hold_Tmr.DN THEN\n        Step := 40;\n      END_IF;\n  40: IF Final_Tmr.DN THEN\n        Step := 50;\n      END_IF;\n  50: IF Drain_Tmr.DN THEN\n        Step := 0;\n        CIP_Done := 1;\n      END_IF;\nEND_CASE;\n\nIF Flow_Tmr.DN THEN\n  CIP_Fault := 1;\n  Step := 0;\nEND_IF;\nIF Stop_PB THEN\n  Step := 0;\nEND_IF;\n\n// outputs from the step\nSupply_Pump := (Step >= 10) AND (Step <= 40);\nRinse_Valve := (Step = 10) OR (Step = 40);\nCaustic_Valve := (Step = 20) OR (Step = 30);\nHeater := (Step = 20) OR ((Step = 30) AND (Return_Temp < 78.0));\nDrain_Valve := Step = 50;\n`,
+  tests: [
+    { name: 'Full cleaning cycle', dt: 100, steps: [[2, { Flow_OK: true, Return_Temp: 20.0 }], [1, { Start_PB: true }], [15, { Start_PB: false }], [30, {}], [10, { Return_Temp: 76.0 }], [10, { Return_Temp: 79.0 }], [30, {}], [12, { Return_Temp: 60.0 }], [20, {}], [8, {}], [12, {}], [5, {}]] },
+    { name: 'Temperature dip restarts the hold', hidden: true, dt: 100, steps: [[2, { Flow_OK: true, Return_Temp: 20.0 }], [1, { Start_PB: true }], [40, { Start_PB: false }], [10, { Return_Temp: 76.0 }], [15, {}], [10, { Return_Temp: 72.0 }], [5, { Return_Temp: 68.0 }], [10, { Return_Temp: 74.0 }], [20, { Return_Temp: 77.0 }], [15, {}], [15, {}]] },
+    { name: 'Flow dip, flow fault, start refused until reset, stop', hidden: true, dt: 100, steps: [[2, { Flow_OK: true, Return_Temp: 20.0 }], [1, { Start_PB: true }], [5, { Start_PB: false }], [5, { Flow_OK: false }], [5, { Flow_OK: true }], [20, { Flow_OK: false }], [5, { Flow_OK: true }], [1, { Start_PB: true }], [5, { Start_PB: false }], [3, { Reset_PB: true }], [3, { Reset_PB: false }], [1, { Start_PB: true }], [5, {}], [5, { Stop_PB: true }], [5, { Stop_PB: false }]] },
+    { name: 'Drain ignores flow, held start does not restart', hidden: true, dt: 100, steps: [[2, { Flow_OK: true, Return_Temp: 80.0 }], [1, { Start_PB: true }], [40, {}], [50, {}], [20, {}], [30, { Flow_OK: false }], [10, {}], [10, { Flow_OK: true }]] }]
 }
 
 ];
