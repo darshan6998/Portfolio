@@ -1993,6 +1993,64 @@ Vent_Valve := Step = 40;
     { name: 'Temperature dip restarts the hold', hidden: true, dt: 100, steps: [[2, { Flow_OK: true, Return_Temp: 20.0 }], [1, { Start_PB: true }], [40, { Start_PB: false }], [10, { Return_Temp: 76.0 }], [15, {}], [10, { Return_Temp: 72.0 }], [5, { Return_Temp: 68.0 }], [10, { Return_Temp: 74.0 }], [20, { Return_Temp: 77.0 }], [15, {}], [15, {}]] },
     { name: 'Flow dip, flow fault, start refused until reset, stop', hidden: true, dt: 100, steps: [[2, { Flow_OK: true, Return_Temp: 20.0 }], [1, { Start_PB: true }], [5, { Start_PB: false }], [5, { Flow_OK: false }], [5, { Flow_OK: true }], [20, { Flow_OK: false }], [5, { Flow_OK: true }], [1, { Start_PB: true }], [5, { Start_PB: false }], [3, { Reset_PB: true }], [3, { Reset_PB: false }], [1, { Start_PB: true }], [5, {}], [5, { Stop_PB: true }], [5, { Stop_PB: false }]] },
     { name: 'Drain ignores flow, held start does not restart', hidden: true, dt: 100, steps: [[2, { Flow_OK: true, Return_Temp: 80.0 }], [1, { Start_PB: true }], [40, {}], [50, {}], [20, {}], [30, { Flow_OK: false }], [10, {}], [10, { Flow_OK: true }]] }]
+},
+{
+  id: 'hopper-level-switches', title: 'Hopper fill from point level switches (illogical-state fault)', diff: 'Easy', topics: ['Interlocks', 'Seal-in', 'Alarms', 'Hysteresis'],
+  desc: `<p>A feed hopper has three point level switches mounted low to high: <code>LS_Low</code>, <code>LS_Mid</code> and <code>LS_High</code>. Each one is TRUE when material covers it. A feeder valve <code>Fill_Valve</code> refills the hopper.</p>
+<ul>
+<li><b>Illogical state:</b> material can't cover a higher switch without covering the ones below it. If <code>LS_Mid</code> is covered while <code>LS_Low</code> is not, or <code>LS_High</code> is covered while <code>LS_Mid</code> is not, a switch has failed. Latch <code>Sensor_Fault</code>.</li>
+<li><code>Reset_PB</code> clears <code>Sensor_Fault</code>, but only once the switches agree again. A reset while they still disagree does nothing.</li>
+<li><code>Level_Code</code>: 0 = empty, 1 = low covered, 2 = mid covered, 3 = high covered (the highest covered switch). While the switches disagree right now it is <b>-1</b>.</li>
+<li><code>Fill_Valve</code> opens when <code>LS_Low</code> is uncovered and stays open until <code>LS_High</code> is covered (it must not close at the low switch). It only runs in <code>Auto</code> with no <code>Sensor_Fault</code>; either one dropping closes it, and it does not reopen by itself until the level next falls below <code>LS_Low</code>.</li>
+</ul>`,
+  tags: [
+    { name: 'LS_Low', type: 'BOOL', dir: 'in', d: 'Low switch covered' },
+    { name: 'LS_Mid', type: 'BOOL', dir: 'in', d: 'Mid switch covered' },
+    { name: 'LS_High', type: 'BOOL', dir: 'in', d: 'High switch covered' },
+    { name: 'Auto', type: 'BOOL', dir: 'in', d: 'Auto mode selected' },
+    { name: 'Reset_PB', type: 'BOOL', dir: 'in', d: 'Fault reset' },
+    { name: 'Fill_Valve', type: 'BOOL', dir: 'out', d: 'Feeder valve' },
+    { name: 'Level_Code', type: 'DINT', dir: 'out', d: '-1, 0, 1, 2, 3' },
+    { name: 'Sensor_Fault', type: 'BOOL', dir: 'out', d: 'Latched illogical-state fault' },
+    { name: 'Illogical', type: 'BOOL', dir: 'int', d: 'Switches disagree this scan' }],
+  starter: `Illogical := (LS_Mid AND NOT LS_Low) OR (LS_High AND NOT LS_Mid);\n\n// latch / reset Sensor_Fault\n\n// Level_Code\n\n// Fill_Valve: start below low, seal in, stop at high\n`,
+  hints: ['Latch the fault with IF Illogical THEN Sensor_Fault := 1; and only allow the reset in an ELSIF, so a reset can never win while the switches still disagree.', 'The valve is a seal-in: (NOT LS_Low OR Fill_Valve) AND NOT LS_High, ANDed with Auto and NOT Sensor_Fault. Using the old value of Fill_Valve is what keeps it open between the low and high switches.'],
+  solution: `// a higher switch covered without the one below it\nIllogical := (LS_Mid AND NOT LS_Low) OR (LS_High AND NOT LS_Mid);\n\nIF Illogical THEN\n  Sensor_Fault := 1;\nELSIF Reset_PB THEN\n  Sensor_Fault := 0;\nEND_IF;\n\nIF Illogical THEN\n  Level_Code := -1;\nELSIF LS_High THEN\n  Level_Code := 3;\nELSIF LS_Mid THEN\n  Level_Code := 2;\nELSIF LS_Low THEN\n  Level_Code := 1;\nELSE\n  Level_Code := 0;\nEND_IF;\n\n// seal-in: start below low, stop at high\nFill_Valve := Auto AND NOT Sensor_Fault AND (NOT LS_Low OR Fill_Valve) AND NOT LS_High;\n`,
+  tests: [
+    { name: 'Fill from empty to high and draw down', steps: [[1, {}], [1, { Auto: true }], [1, { LS_Low: true }], [1, { LS_Mid: true }], [1, { LS_High: true }], [1, { LS_High: false }], [1, { LS_Mid: false }], [1, { LS_Low: false }], [1, { LS_Low: true }]] },
+    { name: 'Failed switch latches the fault, reset refused until it agrees', hidden: true, steps: [[1, { Auto: true }], [1, { LS_Low: true }], [1, { LS_Mid: true }], [1, { LS_Low: false }], [2, { Reset_PB: true }], [1, { Reset_PB: false }], [1, { LS_Low: true }], [1, {}], [1, { Reset_PB: true }], [1, { Reset_PB: false }], [1, { LS_Mid: false }], [1, { LS_Low: false }], [1, { LS_High: true }], [1, { LS_High: false }]] },
+    { name: 'Auto off mid-fill does not restart at mid level', hidden: true, steps: [[1, { Auto: true }], [1, { LS_Low: true }], [1, { Auto: false }], [1, { Auto: true }], [1, { LS_Mid: true }], [1, { LS_Mid: false }], [1, { LS_Low: false }], [1, { LS_Low: true }]] }]
+},
+{
+  id: 'heater-power-share', title: 'Furnace heater zones under a kW demand limit', diff: 'Hard', topics: ['Arrays', 'Bit manipulation', 'Process control', 'Edge detection'],
+  desc: `<p>A furnace has 4 heater zones but the supply can only carry <code>Max_kW</code>. Each zone asks for heat by setting a bit in <code>Req_Bits</code> (bit 0 = zone 0 … bit 3 = zone 3). Zone <i>z</i> draws <code>Zone_kW[z]</code> when it is on. Every scan, decide which zones may fire:</p>
+<ul>
+<li>Visit the 4 zones in priority order, starting at zone <code>Start_Zone</code> and wrapping round: <code>Start_Zone</code>, <code>Start_Zone</code>+1, … back to 0.</li>
+<li>Grant a requesting zone if it fits: running total + <code>Zone_kW[z]</code> ≤ <code>Max_kW</code> (an exact fit is allowed). A zone that doesn't fit is <b>skipped</b>, and the zones after it are still tried, so a smaller zone further down can still get the power that is left.</li>
+<li>Outputs: <code>Grant_Bits</code> (bit <i>z</i> set for each granted zone and nothing else), <code>Total_kW</code> (sum of the granted zones), <code>Shed_Count</code> (zones that asked but were refused).</li>
+<li>So every zone gets its turn, priority rotates: each <b>rising edge</b> of <code>Rotate_Pulse</code> adds 1 to <code>Start_Zone</code>, wrapping 3 → 0. A held pulse rotates only once.</li>
+</ul>
+<p class="note">Example: Max 60 kW, zones 30, 20, 20, 10, all asking, Start_Zone 0 → zones 0 and 1 (50 kW), zone 2 would make 70 so it is skipped, zone 3 fits (60 kW). Grant_Bits = 2#1011 = 11, Shed_Count = 1.</p>`,
+  tags: [
+    { name: 'Req_Bits', type: 'DINT', dir: 'in', d: 'Bit z = zone z calls for heat' },
+    { name: 'Zone_kW', type: 'REAL', dim: 4, dir: 'in', d: 'ARRAY[0..3] OF REAL, heater size' },
+    { name: 'Max_kW', type: 'REAL', dir: 'in', d: 'Supply limit' },
+    { name: 'Rotate_Pulse', type: 'BOOL', dir: 'in', d: 'Rotate priority (rising edge)' },
+    { name: 'Grant_Bits', type: 'DINT', dir: 'out', d: 'Bit z = zone z may fire' },
+    { name: 'Total_kW', type: 'REAL', dir: 'out', d: 'Granted load' },
+    { name: 'Shed_Count', type: 'DINT', dir: 'out', d: 'Requests refused' },
+    { name: 'Start_Zone', type: 'DINT', dir: 'out', d: 'Highest-priority zone, 0..3' },
+    { name: 'Rotate_Prev', type: 'BOOL', dir: 'int', d: 'Rotate_Pulse last scan' },
+    { name: 'i', type: 'DINT', dir: 'int', d: 'Loop counter' },
+    { name: 'z', type: 'DINT', dir: 'int', d: 'Zone being visited' }],
+  starter: `IF Rotate_Pulse AND NOT Rotate_Prev THEN\n  // rotate Start_Zone\nEND_IF;\nRotate_Prev := Rotate_Pulse;\n\nGrant_Bits := 0;\nTotal_kW := 0.0;\nShed_Count := 0;\nFOR i := 0 TO 3 DO\n  z := (Start_Zone + i) MOD 4;\n  // grant or shed zone z\nEND_FOR;\n`,
+  hints: ['Clear Grant_Bits, Total_kW and Shed_Count before the loop every scan. If you only ever set bits, a zone that stops asking keeps its old grant.', 'Inside the loop, IF Req_Bits.[z] THEN test Total_kW + Zone_kW[z] <= Max_kW. If it fits, set Grant_Bits.[z] and add to the total; if not, count it as shed and carry on. Don\'t EXIT the loop at the first zone that doesn\'t fit.'],
+  solution: `// rotate priority once per pulse\nIF Rotate_Pulse AND NOT Rotate_Prev THEN\n  Start_Zone := (Start_Zone + 1) MOD 4;\nEND_IF;\nRotate_Prev := Rotate_Pulse;\n\nGrant_Bits := 0;\nTotal_kW := 0.0;\nShed_Count := 0;\nFOR i := 0 TO 3 DO\n  z := (Start_Zone + i) MOD 4;\n  IF Req_Bits.[z] THEN\n    IF Total_kW + Zone_kW[z] <= Max_kW THEN\n      Grant_Bits.[z] := 1;\n      Total_kW := Total_kW + Zone_kW[z];\n    ELSE\n      // doesn't fit: skip it, keep trying the rest\n      Shed_Count := Shed_Count + 1;\n    END_IF;\n  END_IF;\nEND_FOR;\n`,
+  tests: (() => { const P = [[1, { Rotate_Pulse: true }], [1, { Rotate_Pulse: false }]], kW = [30.0, 20.0, 20.0, 10.0]; return [
+    { name: 'All zones asking, priority rotates', steps: [[1, { Zone_kW: kW, Max_kW: 60.0, Req_Bits: 15 }], ...P, ...P, ...P, ...P] },
+    { name: 'Some zones asking, then none', steps: [[1, { Zone_kW: kW, Max_kW: 40.0, Req_Bits: 5 }], [1, { Req_Bits: 10 }], [1, { Req_Bits: 0 }]] },
+    { name: 'Skip, don\'t stop, at a zone that doesn\'t fit', hidden: true, steps: [[1, { Zone_kW: [50.0, 40.0, 10.0, 5.0], Max_kW: 60.0, Req_Bits: 15 }], [1, { Max_kW: 45.0 }], [1, { Max_kW: 0.0 }], [1, { Max_kW: 200.0 }]] },
+    { name: 'Held pulse rotates once, wraps 3 to 0', hidden: true, steps: [[1, { Zone_kW: kW, Max_kW: 30.0, Req_Bits: 15 }], [5, { Rotate_Pulse: true }], [1, { Rotate_Pulse: false }], ...P, ...P, ...P, ...P] }]; })()
 }
 
 ];
