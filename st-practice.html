@@ -3759,6 +3759,146 @@ Vent_Valve := Step = 40;
     { name: 'Some zones asking, then none', steps: [[1, { Zone_kW: kW, Max_kW: 40.0, Req_Bits: 5 }], [1, { Req_Bits: 10 }], [1, { Req_Bits: 0 }]] },
     { name: 'Skip, don\'t stop, at a zone that doesn\'t fit', hidden: true, steps: [[1, { Zone_kW: [50.0, 40.0, 10.0, 5.0], Max_kW: 60.0, Req_Bits: 15 }], [1, { Max_kW: 45.0 }], [1, { Max_kW: 0.0 }], [1, { Max_kW: 200.0 }]] },
     { name: 'Held pulse rotates once, wraps 3 to 0', hidden: true, steps: [[1, { Zone_kW: kW, Max_kW: 30.0, Req_Bits: 15 }], [5, { Rotate_Pulse: true }], [1, { Rotate_Pulse: false }], ...P, ...P, ...P, ...P] }]; })()
+},
+{
+  id: 'jog-run-control', title: 'Motor jog and run with a control relay', diff: 'Easy', topics: ['Interlocks', 'Seal-in', 'Boolean logic'],
+  desc: `<p>A conveyor drive has a <code>Start_PB</code> for normal running and a <code>Jog_PB</code> the maintenance crew uses to inch the belt while lining it up. Jogging must <b>never</b> seal in: the belt runs only while <code>Jog_PB</code> is held.</p>
+<ul>
+<li><code>Permissive</code> = <code>Stop_PB</code> not pressed, no <code>Overload_Trip</code>, and <code>Guard_Closed</code>. Losing it stops the belt, run or jog.</li>
+<li><code>Run_Latch</code> is the run control relay. <code>Start_PB</code> sets it and it seals itself in while <code>Permissive</code> holds. When it drops (stop, overload or guard opened), it stays off until <code>Start_PB</code> is pressed again, even after the guard is closed.</li>
+<li><code>Jog_Active</code> = <code>Jog_PB</code> held, <code>Permissive</code>, and <code>Run_Latch</code> off. Jog is ignored while the belt is already running.</li>
+<li><code>Motor_Run</code> = <code>Run_Latch</code> OR <code>Jog_Active</code>.</li>
+</ul>
+<p class="note">Both push-buttons read TRUE while pressed. Work out <code>Permissive</code> first, then <code>Run_Latch</code>, then <code>Jog_Active</code>, then <code>Motor_Run</code>.</p>`,
+  tags: [
+    { name: 'Start_PB', type: 'BOOL', dir: 'in', d: 'TRUE while Start is pressed' },
+    { name: 'Stop_PB', type: 'BOOL', dir: 'in', d: 'TRUE while Stop is pressed' },
+    { name: 'Jog_PB', type: 'BOOL', dir: 'in', d: 'TRUE while Jog is pressed' },
+    { name: 'Overload_Trip', type: 'BOOL', dir: 'in', d: 'Overload relay tripped' },
+    { name: 'Guard_Closed', type: 'BOOL', dir: 'in', d: 'Guard door switch made' },
+    { name: 'Run_Latch', type: 'BOOL', dir: 'out', d: 'Run control relay (seals in)' },
+    { name: 'Jog_Active', type: 'BOOL', dir: 'out', d: 'Jogging right now' },
+    { name: 'Motor_Run', type: 'BOOL', dir: 'out', d: 'Motor contactor' },
+    { name: 'Permissive', type: 'BOOL', dir: 'int', d: 'OK to run or jog' }],
+  starter: `Permissive := NOT Stop_PB AND NOT Overload_Trip AND Guard_Closed;\n\n// Run_Latch: Start sets it, it seals itself in\n\n// Jog_Active: only while Jog is held\n\nMotor_Run := ;\n`,
+  hints: ['Seal in the control relay, not the motor: Run_Latch := (Start_PB OR Run_Latch) AND Permissive. If you seal in Motor_Run instead, a jog becomes a run.', 'Jog_Active has no seal-in contact at all: Jog_PB AND Permissive AND NOT Run_Latch. Then Motor_Run is just the OR of the two.'],
+  solution: `// everything that must hold to run or jog
+Permissive := NOT Stop_PB AND NOT Overload_Trip AND Guard_Closed;
+
+// run control relay: seals itself in, never through the jog
+Run_Latch := (Start_PB OR Run_Latch) AND Permissive;
+
+// jog: no seal-in, ignored while running
+Jog_Active := Jog_PB AND Permissive AND NOT Run_Latch;
+
+Motor_Run := Run_Latch OR Jog_Active;
+`,
+  tests: [
+    { name: 'Jog runs only while held', steps: [[2, { Guard_Closed: true }], [3, { Jog_PB: true }], [3, { Jog_PB: false }]] },
+    { name: 'Start seals in, Stop stops', steps: [[1, { Guard_Closed: true }], [1, { Start_PB: true }], [3, { Start_PB: false }], [1, { Stop_PB: true }], [2, { Stop_PB: false }]] },
+    { name: 'A long jog still never seals in; jog ignored while running', hidden: true, steps: [[1, { Guard_Closed: true }], [8, { Jog_PB: true }], [3, { Jog_PB: false }], [2, { Start_PB: true }], [2, { Start_PB: false }], [3, { Jog_PB: true }], [3, { Jog_PB: false }], [1, { Stop_PB: true }], [2, { Stop_PB: false }]] },
+    { name: 'Guard and overload: stop, refuse jog, no restart on reset', hidden: true, steps: [[1, { Guard_Closed: true }], [1, { Start_PB: true }], [2, { Start_PB: false }], [2, { Guard_Closed: false }], [2, { Jog_PB: true }], [2, { Jog_PB: false, Guard_Closed: true }], [2, {}], [1, { Start_PB: true }], [1, { Start_PB: false }], [2, { Overload_Trip: true }], [2, { Jog_PB: true }], [2, { Jog_PB: false, Overload_Trip: false }], [2, {}]] }]
+},
+{
+  id: 'trapezoid-move', title: 'Point-to-point move with a trapezoidal profile', diff: 'Hard', topics: ['Motion', 'REAL math', 'Edge detection', 'Sequencing'],
+  desc: `<p>A furnace charge car is driven by a servo, and you write the motion planner that turns a target into a smooth position command. The car speeds up at <code>Accel</code>, cruises at <code>Max_Vel</code>, and slows down at the same rate so it lands exactly on the target. A short move never reaches <code>Max_Vel</code> and makes a triangle instead.</p>
+<p>The routine runs in a <b>100 ms periodic task</b>. <code>Accel</code> (mm/s²) and <code>Max_Vel</code> (mm/s) are always positive. Speeds below are unsigned; <code>Dir</code> is +1.0 or −1.0.</p>
+<ul>
+<li><b>Start:</b> on the rising edge of <code>Move_Cmd</code>, if not <code>In_Motion</code> and <code>Halt</code> is off: latch <code>Goal</code> := <code>Target_Pos</code>, clear <code>Done</code> and <code>Stopping</code>. If <code>Goal</code> is above <code>Cmd_Pos</code> set <code>Dir</code> := 1.0 and <code>In_Motion</code>; if below, <code>Dir</code> := −1.0 and <code>In_Motion</code>; if equal, just set <code>Done</code>. An edge during a move is ignored, and so are changes to <code>Target_Pos</code>.</li>
+<li><b>Each scan while In_Motion</b>, in this order:
+<ol>
+<li>If <code>Halt</code> is on, latch <code>Stopping</code>.</li>
+<li><code>Remaining</code> := (<code>Goal</code> − <code>Cmd_Pos</code>) × <code>Dir</code>, and <code>dV</code> := <code>Accel</code> / 10.0.</li>
+<li><code>Braking</code> := <code>Stopping</code> OR <code>Remaining</code> ≤ <code>Speed</code>² / (2 × <code>Accel</code>). If braking, <code>Speed</code> := <code>Speed</code> − <code>dV</code>; otherwise <code>Speed</code> := <code>Speed</code> + <code>dV</code>, clamped to <code>Max_Vel</code>.</li>
+<li>If <code>Stopping</code> and <code>Speed</code> ≤ 0.0: <code>Speed</code> := 0.0, clear <code>In_Motion</code>, and stop here (the move is abandoned, <code>Done</code> stays off).</li>
+<li>Otherwise, if <code>Speed</code> &lt; <code>dV</code> set it to <code>dV</code> (a creep speed, so the car always arrives). <code>Step</code> := <code>Speed</code> / 10.0. If <code>Step</code> ≥ <code>Remaining</code>: <code>Cmd_Pos</code> := <code>Goal</code> exactly, <code>Speed</code> := 0.0, clear <code>In_Motion</code>, set <code>Done</code>. Otherwise <code>Cmd_Pos</code> := <code>Cmd_Pos</code> + <code>Dir</code> × <code>Step</code>.</li>
+</ol></li>
+<li><code>Cmd_Vel</code> := <code>Dir</code> × <code>Speed</code> every scan (signed, 0 when stopped).</li>
+</ul>
+<p class="note">The scan that sees the edge also takes the first step. Example: Accel 100, Max_Vel 200 gives dV = 10 mm/s per scan; the first three scans move 1, 2 and 3 mm.</p>`,
+  tags: [
+    { name: 'Move_Cmd', type: 'BOOL', dir: 'in', d: 'Rising edge starts a move' },
+    { name: 'Halt', type: 'BOOL', dir: 'in', d: 'Ramp to a stop and abandon the move' },
+    { name: 'Target_Pos', type: 'REAL', dir: 'in', d: 'Target, mm' },
+    { name: 'Max_Vel', type: 'REAL', dir: 'in', d: 'Cruise speed, mm/s' },
+    { name: 'Accel', type: 'REAL', dir: 'in', d: 'Accel and decel, mm/s²' },
+    { name: 'Cmd_Pos', type: 'REAL', dir: 'out', d: 'Position command, mm' },
+    { name: 'Cmd_Vel', type: 'REAL', dir: 'out', d: 'Signed velocity, mm/s' },
+    { name: 'In_Motion', type: 'BOOL', dir: 'out', d: 'Move in progress' },
+    { name: 'Done', type: 'BOOL', dir: 'out', d: 'Arrived at the goal' },
+    { name: 'Move_Prev', type: 'BOOL', dir: 'int', d: 'Edge storage' },
+    { name: 'Stopping', type: 'BOOL', dir: 'int', d: 'Halt seen during this move' },
+    { name: 'Braking', type: 'BOOL', dir: 'int', d: 'Slowing down this scan' },
+    { name: 'Goal', type: 'REAL', dir: 'int', d: 'Latched target' },
+    { name: 'Dir', type: 'REAL', dir: 'int', d: '+1.0 or -1.0' },
+    { name: 'Speed', type: 'REAL', dir: 'int', d: 'Unsigned speed, mm/s' },
+    { name: 'Remaining', type: 'REAL', dir: 'int', d: 'Distance to go, mm' },
+    { name: 'dV', type: 'REAL', dir: 'int', d: 'Speed change per scan' },
+    { name: 'Step', type: 'REAL', dir: 'int', d: 'Distance this scan, mm' }],
+  starter: `// start a move on the rising edge of Move_Cmd\nIF Move_Cmd AND NOT Move_Prev AND NOT In_Motion AND NOT Halt THEN\n  Goal := Target_Pos;\n  // set Dir and In_Motion, or Done if already there\nEND_IF;\nMove_Prev := Move_Cmd;\n\nIF In_Motion THEN\n  Remaining := (Goal - Cmd_Pos) * Dir;\n  // brake or accelerate, then take one step\nEND_IF;\n`,
+  hints: ['Work in an unsigned Speed and an unsigned Remaining (multiplying by Dir flips a reverse move positive). Then one set of comparisons handles both directions, and only the final position update uses Dir.', 'The stopping distance at speed v with deceleration a is v² / (2a). Start braking as soon as the distance left is no more than that. The last step must land on Goal itself, not Cmd_Pos + Step, or the car overshoots and never sets Done.'],
+  solution: `// start a move on the rising edge
+IF Move_Cmd AND NOT Move_Prev AND NOT In_Motion AND NOT Halt THEN
+  Goal := Target_Pos;
+  Done := 0;
+  Stopping := 0;
+  IF Goal > Cmd_Pos THEN
+    Dir := 1.0;
+    In_Motion := 1;
+  ELSIF Goal < Cmd_Pos THEN
+    Dir := -1.0;
+    In_Motion := 1;
+  ELSE
+    Done := 1;
+  END_IF;
+END_IF;
+Move_Prev := Move_Cmd;
+
+IF In_Motion THEN
+  IF Halt THEN
+    Stopping := 1;
+  END_IF;
+  // unsigned distance to go, speed change per 100 ms scan
+  Remaining := (Goal - Cmd_Pos) * Dir;
+  dV := Accel / 10.0;
+  Braking := Stopping OR (Remaining <= Speed * Speed / (2.0 * Accel));
+  IF Braking THEN
+    Speed := Speed - dV;
+  ELSE
+    Speed := Speed + dV;
+    IF Speed > Max_Vel THEN
+      Speed := Max_Vel;
+    END_IF;
+  END_IF;
+
+  IF Stopping AND Speed <= 0.0 THEN
+    // halted short of the goal
+    Speed := 0.0;
+    In_Motion := 0;
+  ELSE
+    IF Speed < dV THEN
+      Speed := dV;   // creep so the car always arrives
+    END_IF;
+    Step := Speed / 10.0;
+    IF Step >= Remaining THEN
+      Cmd_Pos := Goal;   // land exactly
+      Speed := 0.0;
+      In_Motion := 0;
+      Done := 1;
+    ELSE
+      Cmd_Pos := Cmd_Pos + Dir * Step;
+    END_IF;
+  END_IF;
+END_IF;
+
+Cmd_Vel := Dir * Speed;
+`,
+  tests: (() => { const SET = { Max_Vel: 200.0, Accel: 100.0 }, GO = [[1, { Move_Cmd: true }], [1, { Move_Cmd: false }]]; return [
+    { name: 'Full trapezoid 0 → 500 mm', steps: [[1, { ...SET, Target_Pos: 500.0 }], ...GO, [8, {}], [12, {}], [6, {}], [8, {}], [8, {}], [5, {}]] },
+    { name: 'Short move makes a triangle', steps: [[1, { ...SET, Target_Pos: 100.0 }], ...GO, [5, {}], [5, {}], [5, {}], [5, {}]] },
+    { name: 'Reverse move, then a move to where it already is', hidden: true, steps: [[1, { ...SET, Target_Pos: 300.0 }], ...GO, [40, {}], [1, { Target_Pos: -50.0 }], ...GO, [10, {}], [15, {}], [10, {}], [20, {}], ...GO, [2, {}]] },
+    { name: 'Halt mid-move ramps down short; a held Move_Cmd does not restart', hidden: true, steps: [[1, { ...SET, Target_Pos: 1000.0 }], ...GO, [25, {}], [1, { Halt: true }], [1, { Halt: false }], [8, {}], [15, {}], [1, { Halt: true, Move_Cmd: true }], [3, { Halt: false }], [1, { Move_Cmd: false }], [1, { Move_Cmd: true }], [30, {}], [30, {}], [5, { Target_Pos: 0.0 }], [10, {}], [1, { Move_Cmd: false }], [1, { Move_Cmd: true }], [10, {}]] },
+    { name: 'Edge during a move and target change are ignored', hidden: true, steps: [[1, { ...SET, Target_Pos: 200.0 }], ...GO, [5, { Target_Pos: 900.0 }], ...GO, [10, {}], [30, {}]] }]; })()
 }
 
 ];
@@ -3767,6 +3907,14 @@ PROBLEMS.push(...NEW);
 })();
 </script>
 <script>const EXPLAIN = {
+'jog-run-control': {
+  how: ['Permissive gathers every stop condition into one bit, worked out first, so the run relay and the jog see exactly the same interlocks on the same scan.', 'Run_Latch seals in through its own old value. Because the seal is on the control relay and not on Motor_Run, the jog path can drive the motor without ever feeding the seal.', 'Jog_Active is plain combinational logic with no memory, so the belt stops the scan Jog_PB is released. NOT Run_Latch makes jog do nothing while the belt is already running.', 'When the guard opens, Run_Latch drops and its own seal is gone, so closing the guard does not restart the belt: it needs a new Start_PB.'],
+  pitfalls: ['Sealing in Motor_Run, (Start_PB OR Motor_Run), so a jog latches the belt on and it keeps running after the button is released.', 'Leaving the guard or overload out of the jog path, so the crew can jog with the guard open or the overload tripped.', 'Restarting by itself when the guard is closed again, because the guard was used to block the output instead of breaking the seal.']
+},
+'trapezoid-move': {
+  how: ['The move is latched on the rising edge: Goal is copied from Target_Pos once, so the setpoint can change during a move without disturbing it, and a held Move_Cmd cannot restart one.', 'Speed and Remaining are both unsigned (Remaining is multiplied by Dir), so one set of comparisons serves both directions. Dir only appears in the position update and in Cmd_Vel.', 'Each scan compares the distance left with the stopping distance Speed² / (2 × Accel). While there is room it speeds up to Max_Vel; once there is not, it brakes. A short move hits the braking test before reaching Max_Vel, which gives the triangle.', 'Speed never drops below dV, so the car creeps the last millimetres instead of stalling short, and the final step copies Goal into Cmd_Pos so it lands exactly and Done is set. Halt latches Stopping, which forces braking and ends the move at zero speed with Done off.'],
+  pitfalls: ['Adding the last step instead of snapping to Goal, so the car overshoots, Remaining goes negative and the move never ends cleanly.', 'Working in signed distance and speed, so a reverse move brakes at the wrong point or runs away in the wrong direction.', 'Starting on the Move_Cmd level, or reading Target_Pos every scan, so a held command or a target change mid-move starts a new move.']
+},
 'screw-jam-amps': {
   how: ['Load_Pct normalises the current to the motor nameplate, so the same 150 % and 110 % limits work for any motor. The IF guards the divide, because a new drive with FLA not entered yet would otherwise fault the controller.', 'The blanking timer is enabled by Motor_Run, so it resets on every stop. Every start, including the one after a jam reset, gets the full 2 s of inrush ignored.', 'The jam timer is enabled by blanking-done AND overload. A TONR resets the moment its enable drops, so a short spike that falls back below 150 % starts again from zero. Only a sustained overload, which is what a jammed screw looks like, gets to 1.5 s.', 'The reset is refused while Run_Cmd is on. Otherwise the screw would restart straight into the jam, take another inrush and another trip, and cook the motor.'],
   pitfalls: ['No inrush blanking, so the motor trips on every start (500 % for a fraction of a second is normal).', 'Blanking only the first start after power-up, for example with a latch, so a restart after a stop or a jam reset trips on its inrush.', 'Not guarding FLA = 0, so the divide faults the controller (or gives a huge Load_Pct) before the drive is set up.']
@@ -4124,6 +4272,14 @@ if (typeof module !== 'undefined') module.exports = EXPLAIN;
 </script>
 <script>(function () {
 const LADDER = {
+'jog-run-control': {
+  sol: `XIO(Stop_PB) XIO(Overload_Trip) XIC(Guard_Closed) OTE(Permissive);\nBST XIC(Start_PB) NXB XIC(Run_Latch) BND XIC(Permissive) OTE(Run_Latch);\nXIC(Jog_PB) XIC(Permissive) XIO(Run_Latch) OTE(Jog_Active);\nBST XIC(Run_Latch) NXB XIC(Jog_Active) BND OTE(Motor_Run);`,
+  how: ['Rung 0 puts every stop condition in series into one Permissive bit, so the run and jog rungs share the same interlocks.', 'Rung 1 is the seal-in, and the seal contact is XIC(Run_Latch), the control relay. The jog button is nowhere on this rung, which is why a jog can never turn into a run.', 'Rung 2 has no seal contact at all, so Jog_Active drops the scan Jog_PB is released. XIO(Run_Latch) ignores jog while running. Rung 3 ORs the two into the contactor.']
+},
+'trapezoid-move': {
+  sol: `XIC(Move_Cmd) ONS(Move_Prev) XIO(In_Motion) XIO(Halt) BST MOV(Target_Pos,Goal) NXB OTU(Done) NXB OTU(Stopping) NXB GRT(Goal,Cmd_Pos) MOV(1.0,Dir) OTL(In_Motion) NXB LES(Goal,Cmd_Pos) MOV(-1.0,Dir) OTL(In_Motion) NXB EQU(Goal,Cmd_Pos) OTL(Done) BND;\nXIC(In_Motion) XIC(Halt) OTL(Stopping);\nXIC(In_Motion) BST CPT(Remaining,(Goal-Cmd_Pos)*Dir) NXB DIV(Accel,10.0,dV) BND;\nXIC(In_Motion) BST XIC(Stopping) NXB CMP(Remaining <= Speed*Speed/(2.0*Accel)) BND OTE(Braking);\nXIC(In_Motion) XIC(Braking) SUB(Speed,dV,Speed);\nXIC(In_Motion) XIO(Braking) BST ADD(Speed,dV,Speed) NXB GRT(Speed,Max_Vel) MOV(Max_Vel,Speed) BND;\nXIC(In_Motion) XIC(Stopping) LEQ(Speed,0.0) BST MOV(0.0,Speed) NXB OTU(In_Motion) BND;\nXIC(In_Motion) BST LES(Speed,dV) MOV(dV,Speed) NXB DIV(Speed,10.0,Step) BND;\nXIC(In_Motion) GEQ(Step,Remaining) BST MOV(Goal,Cmd_Pos) NXB MOV(0.0,Speed) NXB OTU(In_Motion) NXB OTL(Done) BND;\nXIC(In_Motion) CPT(Cmd_Pos,Cmd_Pos+Dir*Step);\nCPT(Cmd_Vel,Dir*Speed);`,
+  how: ['Rung 0 is the start. The ONS storage bit follows Move_Cmd, and XIO(In_Motion) and XIO(Halt) refuse an edge during a move or while halted. Its branches latch the goal, then pick the direction with GRT, LES or EQU.', 'Rungs 2–5 are the profile. The CMP on rung 3 is the stopping-distance test, in parallel with XIC(Stopping), and rungs 4 and 5 are the IF / ELSE: SUB when braking, ADD and a GRT clamp when not.', 'Rung 6 ends a halted move. It unlatches In_Motion, so every rung below it, all gated by XIC(In_Motion), is skipped on that scan, which is the ELSE in the ST.', 'Rung 8 is the arrival: when the step would reach the goal it copies Goal itself into Cmd_Pos and unlatches In_Motion, so rung 9, the normal step, does not run on that scan.']
+},
 'hopper-level-switches': {
   sol: `BST XIC(LS_Mid) XIO(LS_Low) NXB XIC(LS_High) XIO(LS_Mid) BND OTE(Illogical);\nXIC(Illogical) OTL(Sensor_Fault);\nXIC(Reset_PB) XIO(Illogical) OTU(Sensor_Fault);\nMOV(0,Level_Code);\nXIC(LS_Low) MOV(1,Level_Code);\nXIC(LS_Mid) MOV(2,Level_Code);\nXIC(LS_High) MOV(3,Level_Code);\nXIC(Illogical) MOV(-1,Level_Code);\nXIC(Auto) XIO(Sensor_Fault) BST XIO(LS_Low) NXB XIC(Fill_Valve) BND XIO(LS_High) OTE(Fill_Valve);`,
   how: ['Rung 0 is the illogical check: two parallel branches, each a higher switch covered (XIC) with the one below it dry (XIO).', 'Rungs 1 and 2 latch and unlatch the fault. XIO(Illogical) on the reset rung is what refuses a reset while the switches still disagree.', 'Rungs 3–7 build Level_Code by overwriting: the later MOVs win, so the highest covered switch sets the code and the illogical rung, last of all, forces -1.', 'The last rung is the seal-in: XIO(LS_Low) in parallel with XIC(Fill_Valve), then XIO(LS_High) to stop at the top, with Auto and no fault in series in front.']
