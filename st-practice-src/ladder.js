@@ -1,5 +1,9 @@
 (function () {
 const LADDER = {
+'star-delta-starter': {
+  sol: `XIC(Reset_PB) OTU(Transfer_Fault);\nBST XIC(Start_PB) NXB XIC(Run_Latch) BND XIO(Stop_PB) XIC(OL_OK) XIO(Transfer_Fault) OTE(Run_Latch);\nXIC(Run_Latch) TON(Star_Tmr,5000,0);\nXIC(Star_Tmr.DN) TON(Gap_Tmr,500,0);\nXIC(Gap_Tmr.DN) XIC(Star_Aux) BST OTL(Transfer_Fault) NXB OTU(Run_Latch) BND;\nXIC(Run_Latch) OTE(Main_K);\nXIC(Run_Latch) XIO(Star_Tmr.DN) OTE(Star_K);\nXIC(Run_Latch) XIC(Gap_Tmr.DN) OTE(Delta_K);`,
+  how: ['Rung 0 is the reset and rung 1 the seal-in, with Stop, the overload and the fault in series after the start / seal branch so any of them drops the run.', 'Rungs 2 and 3 chain two TONs: the star timer runs while the motor runs, and the dead-time timer runs once the star timer is done. Both reset the scan Run_Latch drops.', 'Rung 4 is the weld check. Its output branch latches the fault and unlatches Run_Latch on the same scan, before the output rungs, so Delta_K never closes. Rungs 5–7 decode the contactors: XIO(Star_Tmr.DN) for star, XIC(Gap_Tmr.DN) for delta.']
+},
 'jog-run-control': {
   sol: `XIO(Stop_PB) XIO(Overload_Trip) XIC(Guard_Closed) OTE(Permissive);\nBST XIC(Start_PB) NXB XIC(Run_Latch) BND XIC(Permissive) OTE(Run_Latch);\nXIC(Jog_PB) XIC(Permissive) XIO(Run_Latch) OTE(Jog_Active);\nBST XIC(Run_Latch) NXB XIC(Jog_Active) BND OTE(Motor_Run);`,
   how: ['Rung 0 puts every stop condition in series into one Permissive bit, so the run and jog rungs share the same interlocks.', 'Rung 1 is the seal-in, and the seal contact is XIC(Run_Latch), the control relay. The jog button is nowhere on this rung, which is why a jog can never turn into a run.', 'Rung 2 has no seal contact at all, so Jog_Active drops the scan Jog_PB is released. XIO(Run_Latch) ignores jog while running. Rung 3 ORs the two into the contactor.']

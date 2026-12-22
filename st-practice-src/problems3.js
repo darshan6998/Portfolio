@@ -2191,8 +2191,154 @@ Cmd_Vel := Dir * Speed;
     { name: 'Reverse move, then a move to where it already is', hidden: true, steps: [[1, { ...SET, Target_Pos: 300.0 }], ...GO, [40, {}], [1, { Target_Pos: -50.0 }], ...GO, [10, {}], [15, {}], [10, {}], [20, {}], ...GO, [2, {}]] },
     { name: 'Halt mid-move ramps down short; a held Move_Cmd does not restart', hidden: true, steps: [[1, { ...SET, Target_Pos: 1000.0 }], ...GO, [25, {}], [1, { Halt: true }], [1, { Halt: false }], [8, {}], [15, {}], [1, { Halt: true, Move_Cmd: true }], [3, { Halt: false }], [1, { Move_Cmd: false }], [1, { Move_Cmd: true }], [30, {}], [30, {}], [5, { Target_Pos: 0.0 }], [10, {}], [1, { Move_Cmd: false }], [1, { Move_Cmd: true }], [10, {}]] },
     { name: 'Edge during a move and target change are ignored', hidden: true, steps: [[1, { ...SET, Target_Pos: 200.0 }], ...GO, [5, { Target_Pos: 900.0 }], ...GO, [10, {}], [30, {}]] }]; })()
-}
+},
+// ---------------- 2026-12-21 ----------------
+{
+  id: 'star-delta-starter', title: 'Star-delta (wye-delta) starter with open transition', diff: 'Medium', topics: ['Timers', 'Interlocks', 'Sequencing'],
+  desc: `<p>A large quench-tank circulation pump is started star-delta to cut the inrush current. The motor starts in <b>star</b> (wye) at reduced voltage, then switches to <b>delta</b> for full running torque. Star and delta must <b>never</b> be closed together: that is a dead short across the supply.</p>
+<ul>
+<li><code>Run_Latch</code> is a seal-in: <code>Start_PB</code> starts it, and it drops when <code>Stop_PB</code> is pressed, when <code>OL_OK</code> goes FALSE (overload tripped), or when <code>Transfer_Fault</code> is on. A start press is ignored while any of those is true.</li>
+<li><code>Main_K</code> is on whenever <code>Run_Latch</code> is on.</li>
+<li><b>Star phase:</b> <code>Star_K</code> is on for the first <b>5 s</b> of a run.</li>
+<li><b>Open transition:</b> after the 5 s, <code>Star_K</code> drops and there is a <b>0.5 s</b> dead time with neither star nor delta on, so the star contactor's arc can clear.</li>
+<li><b>Delta phase:</b> after the dead time, <code>Delta_K</code> comes on and stays on for the rest of the run.</li>
+<li><code>Star_Aux</code> is the star contactor's auxiliary contact. Whenever the dead time is complete (the point where delta should be on) and <code>Star_Aux</code> is still TRUE, the star contactor has welded: latch <code>Transfer_Fault</code>, drop the run and never close <code>Delta_K</code>. <code>Star_Aux</code> being on during the star phase is normal.</li>
+<li><code>Reset_PB</code> clears <code>Transfer_Fault</code>. The pump only restarts on a new <code>Start_PB</code> press.</li>
+<li>Every stop starts over: the next run begins with a full 5 s in star.</li>
+</ul>
+<p class="note">Scan time is 50 ms. Time the phases with <code>Star_Tmr</code> (TONR, 5000 ms) and <code>Gap_Tmr</code> (TONR, 500 ms).</p>`,
+  tags: [
+    { name: 'Start_PB', type: 'BOOL', dir: 'in', d: 'Start push button' },
+    { name: 'Stop_PB', type: 'BOOL', dir: 'in', d: 'TRUE while pressed' },
+    { name: 'OL_OK', type: 'BOOL', dir: 'in', d: 'Overload relay healthy' },
+    { name: 'Star_Aux', type: 'BOOL', dir: 'in', d: 'Star contactor aux contact (TRUE = closed)' },
+    { name: 'Reset_PB', type: 'BOOL', dir: 'in', d: 'Fault reset' },
+    { name: 'Main_K', type: 'BOOL', dir: 'out', d: 'Main contactor' },
+    { name: 'Star_K', type: 'BOOL', dir: 'out', d: 'Star contactor' },
+    { name: 'Delta_K', type: 'BOOL', dir: 'out', d: 'Delta contactor' },
+    { name: 'Transfer_Fault', type: 'BOOL', dir: 'out', d: 'Star contactor welded, latched' },
+    { name: 'Run_Latch', type: 'BOOL', dir: 'int', d: 'Run seal-in' },
+    { name: 'Star_Tmr', type: 'FBD_TIMER', dir: 'int', d: 'TONR, 5 s star phase' },
+    { name: 'Gap_Tmr', type: 'FBD_TIMER', dir: 'int', d: 'TONR, 0.5 s dead time' }],
+  starter: `IF Reset_PB THEN\n  Transfer_Fault := 0;\nEND_IF;\n\nRun_Latch := (Start_PB OR Run_Latch) AND NOT Stop_PB AND OL_OK AND NOT Transfer_Fault;\n\nStar_Tmr.PRE := 5000;\nGap_Tmr.PRE := 500;\n`,
+  hints: ['Chain the timers: Star_Tmr is enabled by Run_Latch, and Gap_Tmr is enabled by Star_Tmr.DN. A TONR resets as soon as its enable drops, so a stop resets both.', 'Star_K = Run_Latch AND NOT Star_Tmr.DN. Delta_K = Run_Latch AND Gap_Tmr.DN. Check Gap_Tmr.DN AND Star_Aux before you write the outputs, and drop Run_Latch in the same IF, so Delta_K never gets even one scan on a welded star.'],
+  solution: `// fault reset first, so a fault set below holds until the next reset
+IF Reset_PB THEN
+  Transfer_Fault := 0;
+END_IF;
 
+// seal-in
+Run_Latch := (Start_PB OR Run_Latch) AND NOT Stop_PB AND OL_OK AND NOT Transfer_Fault;
+
+// 5 s in star, then 0.5 s dead time
+Star_Tmr.PRE := 5000;
+Star_Tmr.TimerEnable := Run_Latch;
+TONR(Star_Tmr);
+
+Gap_Tmr.PRE := 500;
+Gap_Tmr.TimerEnable := Star_Tmr.DN;
+TONR(Gap_Tmr);
+
+// star still closed when delta is due: welded contactor
+IF Gap_Tmr.DN AND Star_Aux THEN
+  Transfer_Fault := 1;
+  Run_Latch := 0;
+END_IF;
+
+Main_K := Run_Latch;
+Star_K := Run_Latch AND NOT Star_Tmr.DN;
+Delta_K := Run_Latch AND Gap_Tmr.DN;
+`,
+  tests: [
+    { name: 'Start in star, dead time, delta, stop', dt: 50, steps: [[5, { OL_OK: true }], [2, { Start_PB: true }], [3, { Start_PB: false }], [50, {}], [50, {}], [20, {}], [40, {}], [5, { Stop_PB: true }], [10, { Stop_PB: false }]] },
+    { name: 'Stop in star restarts the full 5 s; overload in delta', hidden: true, dt: 50, steps: [[5, { OL_OK: true }], [2, { Start_PB: true }], [60, { Start_PB: false }], [3, { Stop_PB: true }], [5, { Stop_PB: false }], [2, { Start_PB: true }], [60, { Start_PB: false }], [30, {}], [8, {}], [20, {}], [5, { OL_OK: false }], [10, { OL_OK: true }]] },
+    { name: 'Welded star contactor faults instead of closing delta', hidden: true, dt: 50, steps: [[5, { OL_OK: true }], [2, { Start_PB: true }], [30, { Start_PB: false }], [30, { Star_Aux: true }], [50, {}], [10, {}], [2, { Start_PB: true }], [5, { Start_PB: false }], [3, { Reset_PB: true, Star_Aux: false }], [10, { Reset_PB: false }], [2, { Start_PB: true }], [40, { Start_PB: false }], [80, {}]] }]
+},
+{
+  id: 'rolling-ppm', title: 'Parts per minute over a rolling window', diff: 'Hard', topics: ['Counters', 'Arrays', 'Timers', 'Production tracking'],
+  desc: `<p>The line display shows parts per minute for a packaging conveyor. A plain "count for a minute, then clear" jumps around and is up to a minute out of date, so instead the minute is split into four <b>15 s buckets</b>. Every 15 s the newest bucket is closed and the oldest falls out of the window.</p>
+<ul>
+<li>Count each part on the <b>rising edge</b> of <code>Part_PE</code> (a long box blocking the eye is one part). Each part adds 1 to the open bucket <code>Cur_Count</code> and to <code>Total_Parts</code> straight away.</li>
+<li>Every 15 s (when <code>Bucket_Tmr</code> is done): shift the closed buckets one place, <code>Buckets[3]</code> ← <code>Buckets[2]</code> ← <code>Buckets[1]</code> ← <code>Buckets[0]</code>, put <code>Cur_Count</code> into <code>Buckets[0]</code>, clear <code>Cur_Count</code> and restart the timer. The old <code>Buckets[3]</code> is dropped.</li>
+<li><code>PPM</code> = the sum of the four closed buckets, worked out when a bucket closes and held until the next close. Before four buckets have closed it is the sum of those closed so far.</li>
+<li><code>Window_Full</code> turns on once four buckets have closed since the start or the last reset.</li>
+<li><code>Peak_PPM</code> is the highest <code>PPM</code> seen while <code>Window_Full</code> is on.</li>
+<li>While <code>Reset_PB</code> is held, clear everything (buckets, <code>Cur_Count</code>, <code>PPM</code>, <code>Peak_PPM</code>, <code>Total_Parts</code>, <code>Window_Full</code>) and hold the timer at zero. Releasing it starts a fresh 15 s bucket.</li>
+</ul>
+<p class="note">Scan time is 250 ms. <code>Bucket_Tmr</code> is a TONR with a 15000 ms preset that runs all the time except during a reset. One way to restart it: set <code>Bucket_Tmr.Reset := 1</code>, call <code>TONR(Bucket_Tmr)</code> again, then set <code>Reset</code> back to 0.</p>`,
+  tags: [
+    { name: 'Part_PE', type: 'BOOL', dir: 'in', d: 'Photo-eye, TRUE while blocked' },
+    { name: 'Reset_PB', type: 'BOOL', dir: 'in', d: 'Clear the counts' },
+    { name: 'PPM', type: 'DINT', dir: 'out', d: 'Parts in the last minute' },
+    { name: 'Peak_PPM', type: 'DINT', dir: 'out', d: 'Best full-minute rate' },
+    { name: 'Total_Parts', type: 'DINT', dir: 'out', d: 'Parts since reset' },
+    { name: 'Window_Full', type: 'BOOL', dir: 'out', d: 'A full minute of data' },
+    { name: 'Buckets', type: 'DINT', dim: 4, dir: 'int', d: 'ARRAY[0..3], closed buckets, [0] newest' },
+    { name: 'Cur_Count', type: 'DINT', dir: 'int', d: 'Parts in the open bucket' },
+    { name: 'Filled', type: 'DINT', dir: 'int', d: 'Buckets closed since reset (0–4)' },
+    { name: 'PE_Prev', type: 'BOOL', dir: 'int', d: 'Edge memory' },
+    { name: 'PE_Edge', type: 'BOOL', dir: 'int', d: 'One-scan part pulse' },
+    { name: 'i', type: 'DINT', dir: 'int', d: 'Loop index' },
+    { name: 'Bucket_Tmr', type: 'FBD_TIMER', dir: 'int', d: 'TONR, 15 s bucket' }],
+  starter: `PE_Edge := Part_PE AND NOT PE_Prev;\nPE_Prev := Part_PE;\n\nBucket_Tmr.PRE := 15000;\nBucket_Tmr.TimerEnable := NOT Reset_PB;\nTONR(Bucket_Tmr);\n\nIF Bucket_Tmr.DN THEN\n  // close the bucket\nEND_IF;\n`,
+  hints: ['Shift from the top down: FOR i := 3 TO 1 BY -1 DO Buckets[i] := Buckets[i - 1]; END_FOR; then Buckets[0] := Cur_Count. Looping upward copies Buckets[0] into every slot.', 'Count closes in Filled and stop at 4. Re-add all four buckets into PPM after each close, and only compare against Peak_PPM once Filled has reached 4.'],
+  solution: `// one count per part
+PE_Edge := Part_PE AND NOT PE_Prev;
+PE_Prev := Part_PE;
+
+IF Reset_PB THEN
+  FOR i := 0 TO 3 DO
+    Buckets[i] := 0;
+  END_FOR;
+  Cur_Count := 0;
+  Filled := 0;
+  PPM := 0;
+  Peak_PPM := 0;
+  Total_Parts := 0;
+  Window_Full := 0;
+ELSIF PE_Edge THEN
+  Cur_Count := Cur_Count + 1;
+  Total_Parts := Total_Parts + 1;
+END_IF;
+
+// free-running 15 s bucket clock
+Bucket_Tmr.PRE := 15000;
+Bucket_Tmr.TimerEnable := NOT Reset_PB;
+Bucket_Tmr.Reset := 0;
+TONR(Bucket_Tmr);
+
+IF Bucket_Tmr.DN THEN
+  // close the bucket: shift from the top down, newest into [0]
+  FOR i := 3 TO 1 BY -1 DO
+    Buckets[i] := Buckets[i - 1];
+  END_FOR;
+  Buckets[0] := Cur_Count;
+  Cur_Count := 0;
+  IF Filled < 4 THEN
+    Filled := Filled + 1;
+  END_IF;
+
+  PPM := 0;
+  FOR i := 0 TO 3 DO
+    PPM := PPM + Buckets[i];
+  END_FOR;
+  Window_Full := Filled >= 4;
+  IF Window_Full AND PPM > Peak_PPM THEN
+    Peak_PPM := PPM;
+  END_IF;
+
+  // restart the clock
+  Bucket_Tmr.Reset := 1;
+  TONR(Bucket_Tmr);
+  Bucket_Tmr.Reset := 0;
+END_IF;
+`,
+  // a bucket's worth of steps starting mid-bucket: n parts (one scan on, one off), then idle to mid next bucket
+  tests: (() => { const unit = (n) => [...[].concat(...Array.from({ length: n }, () => [[1, { Part_PE: true }], [1, { Part_PE: false }]])), [60 - 2 * n, {}]], run = (ns) => [].concat(...ns.map(unit)); return [
+    { name: 'Four buckets fill the window, then one rolls off', dt: 250, steps: [[30, {}], ...run([3, 5, 2, 6, 0, 0])] },
+    { name: 'Uneven buckets roll through the window; the peak holds', hidden: true, dt: 250, steps: [[30, {}], ...run([8, 1, 7, 2, 0, 0, 4, 0, 0, 0, 0])] },
+    { name: 'A long box counts once; reset clears and restarts the clock', hidden: true, dt: 250, steps: [[30, {}], [20, { Part_PE: true }], [40, { Part_PE: false }], ...run([4, 4, 4, 4]), [4, { Reset_PB: true }], [26, { Reset_PB: false }], ...run([2, 0, 3, 1, 5])] }]; })()
+}
 ];
 
 PROBLEMS.push(...NEW);
