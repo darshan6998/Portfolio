@@ -2338,6 +2338,172 @@ END_IF;
     { name: 'Four buckets fill the window, then one rolls off', dt: 250, steps: [[30, {}], ...run([3, 5, 2, 6, 0, 0])] },
     { name: 'Uneven buckets roll through the window; the peak holds', hidden: true, dt: 250, steps: [[30, {}], ...run([8, 1, 7, 2, 0, 0, 4, 0, 0, 0, 0])] },
     { name: 'A long box counts once; reset clears and restarts the clock', hidden: true, dt: 250, steps: [[30, {}], [20, { Part_PE: true }], [40, { Part_PE: false }], ...run([4, 4, 4, 4]), [4, { Reset_PB: true }], [26, { Reset_PB: false }], ...run([2, 0, 3, 1, 5])] }]; })()
+},
+{
+  id: 'mov-travel-timeout', title: 'Motor-operated valve with travel timeout', diff: 'Medium', topics: ['Interlocks', 'Timers', 'Alarms', 'Status codes'],
+  desc: `<p>A motor-operated isolation valve (MOV) on a pump skid is driven by two contactors: <code>Open_Out</code> runs the actuator open and <code>Close_Out</code> runs it closed. Limit switches <code>Open_LS</code> and <code>Closed_LS</code> are made at the ends of travel. A healthy stroke takes about 5 s, so if the valve hasn't reached its end in <b>8 s</b> it is stuck or the linkage has slipped.</p>
+<ul>
+<li>A press of <code>Open_PB</code> starts the valve opening, and it keeps running after the button is released. <code>Close_PB</code> does the same for closing.</li>
+<li>A direction will <b>not</b> start if: its own limit switch is already made, the valve is moving the other way, the other button is pressed at the same time, or <code>Travel_Fault</code> is on.</li>
+<li>Opening stops when <code>Open_LS</code> makes. Closing stops when <code>Closed_LS</code> makes. <code>Stop_PB</code> stops either direction.</li>
+<li><code>Travel_Tmr</code> times every stroke from zero: it runs while either output is on and resets whenever the valve stops. If it reaches 8 s, latch <code>Travel_Fault</code> and drop both outputs on that scan.</li>
+<li><code>Reset_PB</code> clears <code>Travel_Fault</code>. It does not restart the valve: the operator presses Open or Close again.</li>
+<li><code>Valve_Pos</code> is a status code for the HMI: <b>1</b> = closed (only <code>Closed_LS</code> made), <b>2</b> = open (only <code>Open_LS</code> made), <b>3</b> = both switches made (switch fault), <b>0</b> = neither (in travel or stopped mid-stroke).</li>
+</ul>
+<p class="note">Scan time is 100 ms. <code>Travel_Tmr</code> is a TONR with an 8000 ms preset.</p>`,
+  tags: [
+    { name: 'Open_PB', type: 'BOOL', dir: 'in', d: 'Momentary open command' },
+    { name: 'Close_PB', type: 'BOOL', dir: 'in', d: 'Momentary close command' },
+    { name: 'Stop_PB', type: 'BOOL', dir: 'in', d: 'TRUE while pressed' },
+    { name: 'Reset_PB', type: 'BOOL', dir: 'in', d: 'Fault reset' },
+    { name: 'Open_LS', type: 'BOOL', dir: 'in', d: 'Fully-open limit switch' },
+    { name: 'Closed_LS', type: 'BOOL', dir: 'in', d: 'Fully-closed limit switch' },
+    { name: 'Open_Out', type: 'BOOL', dir: 'out', d: 'Open contactor' },
+    { name: 'Close_Out', type: 'BOOL', dir: 'out', d: 'Close contactor' },
+    { name: 'Travel_Fault', type: 'BOOL', dir: 'out', d: 'Latched: stroke took over 8 s' },
+    { name: 'Valve_Pos', type: 'DINT', dir: 'out', d: '0 mid, 1 closed, 2 open, 3 both made' },
+    { name: 'Travel_Tmr', type: 'FBD_TIMER', dir: 'int', d: 'TONR, 8000 ms stroke watchdog' }],
+  starter: `IF Reset_PB THEN\n  Travel_Fault := 0;\nEND_IF;\n\n// start each direction, then stop it at its limit\n\nTravel_Tmr.PRE := 8000;\nTravel_Tmr.TimerEnable := Open_Out OR Close_Out;\nTONR(Travel_Tmr);\n`,
+  hints: ['Use IF ... THEN Open_Out := 1 for the start (with all the "will not start" checks) and a separate IF Stop_PB OR Open_LS THEN Open_Out := 0 for the stop. Put the stops after the starts so a stop always wins.', 'Enable the TONR from Open_Out OR Close_Out. Because it is a TONR (not a retentive timer) it clears every time the valve stops, so each stroke gets the full 8 s.'],
+  solution: `IF Reset_PB THEN
+  Travel_Fault := 0;
+END_IF;
+
+// start: not already there, not moving the other way, no fault
+IF Open_PB AND NOT Close_PB AND NOT Close_Out AND NOT Open_LS AND NOT Travel_Fault THEN
+  Open_Out := 1;
+END_IF;
+IF Close_PB AND NOT Open_PB AND NOT Open_Out AND NOT Closed_LS AND NOT Travel_Fault THEN
+  Close_Out := 1;
+END_IF;
+
+// stop at the limit or on Stop
+IF Stop_PB OR Open_LS THEN
+  Open_Out := 0;
+END_IF;
+IF Stop_PB OR Closed_LS THEN
+  Close_Out := 0;
+END_IF;
+
+// stroke watchdog, fresh for every stroke
+Travel_Tmr.PRE := 8000;
+Travel_Tmr.TimerEnable := Open_Out OR Close_Out;
+TONR(Travel_Tmr);
+
+IF Travel_Tmr.DN THEN
+  Travel_Fault := 1;
+  Open_Out := 0;
+  Close_Out := 0;
+END_IF;
+
+// HMI position code
+IF Open_LS AND Closed_LS THEN
+  Valve_Pos := 3;
+ELSIF Open_LS THEN
+  Valve_Pos := 2;
+ELSIF Closed_LS THEN
+  Valve_Pos := 1;
+ELSE
+  Valve_Pos := 0;
+END_IF;
+`,
+  tests: [
+    { name: 'Open, then close, normal strokes', dt: 100, steps: [[3, { Closed_LS: true }], [2, { Open_PB: true }], [3, { Open_PB: false }], [10, { Closed_LS: false }], [30, {}], [5, { Open_LS: true }], [2, { Close_PB: true }], [3, { Close_PB: false }], [20, { Open_LS: false }], [10, { Closed_LS: true }]] },
+    { name: 'Stuck valve faults at 8 s; a stopped stroke restarts with a fresh 8 s', hidden: true, dt: 100, steps: [[3, { Closed_LS: true }], [2, { Open_PB: true }], [3, { Open_PB: false }], [50, {}], [40, {}], [3, { Open_PB: true }], [3, { Open_PB: false, Reset_PB: true }], [3, { Reset_PB: false }], [2, { Open_PB: true }], [3, { Open_PB: false, Closed_LS: false }], [55, {}], [3, { Stop_PB: true }], [3, { Stop_PB: false }], [2, { Open_PB: true }], [3, { Open_PB: false }], [50, {}], [5, { Open_LS: true }]] },
+    { name: 'Already open, opposite button while moving, both switches made', hidden: true, dt: 100, steps: [[3, { Open_LS: true }], [3, { Open_PB: true }], [3, { Open_PB: false }], [2, { Close_PB: true }], [3, { Close_PB: false, Open_LS: false }], [3, { Open_PB: true }], [10, { Open_PB: false }], [10, { Closed_LS: true }], [3, { Close_PB: true, Open_PB: true }], [3, { Close_PB: false, Open_PB: false, Closed_LS: false }], [3, { Open_PB: true, Close_PB: true }], [5, { Open_PB: false, Close_PB: false, Open_LS: true, Closed_LS: true }], [3, { Open_LS: false }]] }]
+},
+{
+  id: 'pulse-jet-cleaning', title: 'Dust collector pulse-jet cleaning sequencer', diff: 'Hard', topics: ['CASE sequencing', 'Hysteresis', 'Bit manipulation', 'Timers'],
+  desc: `<p>A baghouse dust collector on a furnace exhaust has 8 rows of filter bags. Each row has a solenoid valve that fires a short blast of compressed air down the bags to knock the dust cake off. The valves are wired to one output word: bit <i>n</i> of <code>Valve_Word</code> drives row <i>n</i> (0–7). Cleaning is <b>on demand</b>, driven by the pressure drop across the bags, <code>DP_inH2O</code>.</p>
+<ul>
+<li><b>Demand</b> (hysteresis): <code>Demand</code> turns on when <code>DP_inH2O</code> ≥ 4.0 and off when it is ≤ 2.5. In between it keeps its last state. While <code>Enable</code> (fan running) is off, <code>Demand</code> is off.</li>
+<li>Use <code>Step</code> with CASE: <b>0</b> = idle, <b>1</b> = pulse, <b>2</b> = gap.
+  <ul>
+  <li>Idle: when <code>Demand</code> is on, go straight to pulse.</li>
+  <li>Pulse: valve <code>Valve_Idx</code> is on. After 1 s (<code>Pulse_Tmr</code>), advance <code>Valve_Idx</code> to the next row and go to gap. After row 7 comes row 0, and that wrap adds 1 to <code>Cycles</code>.</li>
+  <li>Gap: all valves off for 4 s (<code>Gap_Tmr</code>) so the air header can recover. Then pulse again if <code>Demand</code> is still on, otherwise go idle.</li>
+  </ul></li>
+<li>A pulse that has started always finishes, even if <code>Demand</code> drops during it.</li>
+<li><b>Resume, don't restart.</b> <code>Valve_Idx</code> is kept between demands, so the next clean starts at the row after the last one fired. (Restarting from row 0 every time cleans the first rows to death and never reaches the last.)</li>
+<li>If <code>Enable</code> goes off, go idle and turn all valves off at once. A pulse cut short does not advance <code>Valve_Idx</code>.</li>
+<li><code>Valve_Word</code> has at most one bit on: bit <code>Valve_Idx</code> during a pulse, otherwise 0. <code>Cleaning</code> is on whenever <code>Step</code> is not 0.</li>
+</ul>
+<p class="note">Scan time is 100 ms. <code>Pulse_Tmr</code> (1000 ms) and <code>Gap_Tmr</code> (4000 ms) are TONRs. Enable each one only in its own step, so it resets as soon as the step changes. Indirect bit syntax: <code>Valve_Word.[Valve_Idx] := 1;</code></p>`,
+  tags: [
+    { name: 'Enable', type: 'BOOL', dir: 'in', d: 'Collector fan running' },
+    { name: 'DP_inH2O', type: 'REAL', dir: 'in', d: 'Bag differential pressure, inH2O' },
+    { name: 'Demand', type: 'BOOL', dir: 'out', d: 'Cleaning wanted (4.0 on / 2.5 off)' },
+    { name: 'Cleaning', type: 'BOOL', dir: 'out', d: 'Sequence active' },
+    { name: 'Valve_Word', type: 'DINT', dir: 'out', d: 'Bit n = row n solenoid' },
+    { name: 'Valve_Idx', type: 'DINT', dir: 'out', d: 'Row to fire next (0–7)' },
+    { name: 'Cycles', type: 'DINT', dir: 'out', d: 'Full passes through all 8 rows' },
+    { name: 'Step', type: 'DINT', dir: 'int', d: '0 idle, 1 pulse, 2 gap' },
+    { name: 'Pulse_Tmr', type: 'FBD_TIMER', dir: 'int', d: 'TONR, 1000 ms' },
+    { name: 'Gap_Tmr', type: 'FBD_TIMER', dir: 'int', d: 'TONR, 4000 ms' }],
+  starter: `// demand with hysteresis\n\nPulse_Tmr.PRE := 1000;\nPulse_Tmr.TimerEnable := Enable AND (Step = 1);\nTONR(Pulse_Tmr);\n\nCASE Step OF\n  0: ;\n  1: ;\n  2: ;\nEND_CASE;\n\nValve_Word := 0;\n`,
+  hints: ['Hysteresis is IF / ELSIF with no ELSE: set at ≥ 4.0, clear at ≤ 2.5, and between them nothing is written, so Demand keeps its value.', 'Build Valve_Word after the CASE: clear it to 0, then IF Step = 1 THEN Valve_Word.[Valve_Idx] := 1. Advance with Valve_Idx := Valve_Idx + 1; IF Valve_Idx > 7 THEN Valve_Idx := 0; Cycles := Cycles + 1; END_IF.'],
+  solution: `// demand with hysteresis, only while the fan runs
+IF NOT Enable THEN
+  Demand := 0;
+ELSIF DP_inH2O >= 4.0 THEN
+  Demand := 1;
+ELSIF DP_inH2O <= 2.5 THEN
+  Demand := 0;
+END_IF;
+
+// fan stopped: abandon the sequence at once
+IF NOT Enable THEN
+  Step := 0;
+END_IF;
+
+// each timer runs only in its own step
+Pulse_Tmr.PRE := 1000;
+Pulse_Tmr.TimerEnable := Enable AND (Step = 1);
+TONR(Pulse_Tmr);
+
+Gap_Tmr.PRE := 4000;
+Gap_Tmr.TimerEnable := Enable AND (Step = 2);
+TONR(Gap_Tmr);
+
+CASE Step OF
+  0: // idle
+    IF Demand THEN
+      Step := 1;
+    END_IF;
+
+  1: // pulse row Valve_Idx
+    IF Pulse_Tmr.DN THEN
+      Valve_Idx := Valve_Idx + 1;
+      IF Valve_Idx > 7 THEN
+        Valve_Idx := 0;
+        Cycles := Cycles + 1;
+      END_IF;
+      Step := 2;
+    END_IF;
+
+  2: // let the header recover
+    IF Gap_Tmr.DN THEN
+      IF Demand THEN
+        Step := 1;
+      ELSE
+        Step := 0;
+      END_IF;
+    END_IF;
+END_CASE;
+
+// one solenoid at most
+Valve_Word := 0;
+IF Step = 1 THEN
+  Valve_Word.[Valve_Idx] := 1;
+END_IF;
+Cleaning := Step <> 0;
+`,
+  // pulse lasts ~1.1 s and a full pulse + gap ~5.2 s (52 scans); checks sit mid-pulse or mid-gap,
+  // and each demand episode is at most 3 pulses so a scan of drift per pulse stays well inside the margins
+  tests: (() => { const ep = (n) => [[5, { DP_inH2O: 5.0 }], [52 * (n - 1) + 25, {}], [40, { DP_inH2O: 2.0 }]]; return [
+    { name: 'Demand starts the rows in turn; low DP finishes the gap and stops', dt: 100, steps: [[5, { Enable: true, DP_inH2O: 1.0 }], [5, { DP_inH2O: 3.0 }], [5, { DP_inH2O: 4.5 }], [25, {}], [28, {}], [25, { DP_inH2O: 3.0 }], [27, {}], [30, { DP_inH2O: 2.0 }], [40, {}]] },
+    { name: 'Resumes at the next row, wraps 7 to 0, fan stop mid-pulse', hidden: true, dt: 100, steps: [[5, { Enable: true, DP_inH2O: 1.0 }], ...ep(3), ...ep(3), ...ep(3), [5, { DP_inH2O: 5.0 }], [3, { Enable: false }], [5, { Enable: true }], [30, {}], [40, { DP_inH2O: 2.0 }]] },
+    { name: 'Hysteresis edges; a started pulse always finishes', hidden: true, dt: 100, steps: [[5, { Enable: true, DP_inH2O: 3.9 }], [5, { DP_inH2O: 4.0 }], [25, { DP_inH2O: 2.6 }], [26, {}], [2, { DP_inH2O: 2.5 }], [20, {}], [40, {}], [5, { DP_inH2O: 3.5 }]] }]; })()
 }
 ];
 
