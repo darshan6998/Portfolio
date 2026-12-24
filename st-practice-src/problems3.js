@@ -2504,6 +2504,127 @@ Cleaning := Step <> 0;
     { name: 'Demand starts the rows in turn; low DP finishes the gap and stops', dt: 100, steps: [[5, { Enable: true, DP_inH2O: 1.0 }], [5, { DP_inH2O: 3.0 }], [5, { DP_inH2O: 4.5 }], [25, {}], [28, {}], [25, { DP_inH2O: 3.0 }], [27, {}], [30, { DP_inH2O: 2.0 }], [40, {}]] },
     { name: 'Resumes at the next row, wraps 7 to 0, fan stop mid-pulse', hidden: true, dt: 100, steps: [[5, { Enable: true, DP_inH2O: 1.0 }], ...ep(3), ...ep(3), ...ep(3), [5, { DP_inH2O: 5.0 }], [3, { Enable: false }], [5, { Enable: true }], [30, {}], [40, { DP_inH2O: 2.0 }]] },
     { name: 'Hysteresis edges; a started pulse always finishes', hidden: true, dt: 100, steps: [[5, { Enable: true, DP_inH2O: 3.9 }], [5, { DP_inH2O: 4.0 }], [25, { DP_inH2O: 2.6 }], [26, {}], [2, { DP_inH2O: 2.5 }], [20, {}], [40, {}], [5, { DP_inH2O: 3.5 }]] }]; })()
+},
+// ---------------- 2026-12-23 ----------------
+{
+  id: 'recipe-selector', title: 'Furnace recipe select from a selector switch', diff: 'Easy', topics: ['CASE', 'Interlocks', 'Data handling'],
+  desc: `<p>A heat-treat furnace has a 3-position recipe selector on the operator panel. Each position closes its own contact: <code>Sel_1</code> (Harden), <code>Sel_2</code> (Temper), <code>Sel_3</code> (Anneal). Load the matching recipe into the furnace setpoints.</p>
+<table><tr><th>Recipe_No</th><th>Recipe</th><th>Temp_SP (°C)</th><th>Soak_Min</th></tr>
+<tr><td>1</td><td>Harden</td><td>850.0</td><td>30</td></tr>
+<tr><td>2</td><td>Temper</td><td>200.0</td><td>120</td></tr>
+<tr><td>3</td><td>Anneal</td><td>700.0</td><td>240</td></tr></table>
+<ul>
+<li><code>Sel_Num</code> is 1, 2 or 3 when <b>exactly one</b> contact is made, otherwise 0. <code>Sel_Fault</code> is on whenever <code>Sel_Num</code> is 0 (no contact, as when the knob is between positions, or two contacts at once from a bad switch or wiring).</li>
+<li>When the furnace is <b>not</b> in a cycle (<code>Cycle_Active</code> off) and <code>Sel_Num</code> is valid, load it into <code>Recipe_No</code>, <code>Temp_SP</code> and <code>Soak_Min</code>.</li>
+<li>During a cycle the recipe is <b>frozen</b>: moving the knob changes nothing. A fault also changes nothing: the last good recipe stays loaded, it is never cleared to 0.</li>
+<li><code>Sel_Mismatch</code> warns the operator: on while <code>Cycle_Active</code> is on and the knob is on a valid position that differs from <code>Recipe_No</code>.</li>
+<li>At power-up nothing is loaded: <code>Recipe_No</code> = 0, <code>Temp_SP</code> = 0.0, <code>Soak_Min</code> = 0.</li>
+</ul>`,
+  tags: [
+    { name: 'Sel_1', type: 'BOOL', dir: 'in', d: 'Selector position 1, Harden' },
+    { name: 'Sel_2', type: 'BOOL', dir: 'in', d: 'Selector position 2, Temper' },
+    { name: 'Sel_3', type: 'BOOL', dir: 'in', d: 'Selector position 3, Anneal' },
+    { name: 'Cycle_Active', type: 'BOOL', dir: 'in', d: 'Furnace cycle running' },
+    { name: 'Recipe_No', type: 'DINT', dir: 'out', d: 'Loaded recipe (0 = none)' },
+    { name: 'Temp_SP', type: 'REAL', dir: 'out', d: 'Furnace setpoint, °C' },
+    { name: 'Soak_Min', type: 'DINT', dir: 'out', d: 'Soak time, minutes' },
+    { name: 'Sel_Fault', type: 'BOOL', dir: 'out', d: 'No position or more than one' },
+    { name: 'Sel_Mismatch', type: 'BOOL', dir: 'out', d: 'Knob moved during a cycle' },
+    { name: 'Sel_Num', type: 'DINT', dir: 'int', d: 'Decoded knob position, 0 = invalid' }],
+  starter: `// decode the knob: exactly one contact made\nIF Sel_1 AND NOT Sel_2 AND NOT Sel_3 THEN\n  Sel_Num := 1;\n// ...\nEND_IF;\n\n// load only when it is safe\n`,
+  hints: ['Decode with IF / ELSIF and finish with ELSE Sel_Num := 0. Each branch checks that its own contact is made AND the other two are not, so two contacts at once falls through to the ELSE.', 'Put the whole load inside IF NOT Cycle_Active AND Sel_Num <> 0 THEN ... END_IF, with a CASE Recipe_No OF inside for the setpoints. Write no ELSE: when the IF is false nothing is written, so the last recipe is held.'],
+  solution: `// decode the knob: exactly one contact made
+IF Sel_1 AND NOT Sel_2 AND NOT Sel_3 THEN
+  Sel_Num := 1;
+ELSIF Sel_2 AND NOT Sel_1 AND NOT Sel_3 THEN
+  Sel_Num := 2;
+ELSIF Sel_3 AND NOT Sel_1 AND NOT Sel_2 THEN
+  Sel_Num := 3;
+ELSE
+  Sel_Num := 0;
+END_IF;
+Sel_Fault := Sel_Num = 0;
+
+// load only between cycles, and only a good selection
+IF NOT Cycle_Active AND Sel_Num <> 0 THEN
+  Recipe_No := Sel_Num;
+  CASE Recipe_No OF
+    1: Temp_SP := 850.0;
+       Soak_Min := 30;
+    2: Temp_SP := 200.0;
+       Soak_Min := 120;
+    3: Temp_SP := 700.0;
+       Soak_Min := 240;
+  END_CASE;
+END_IF;
+
+// knob moved to another recipe mid-cycle
+Sel_Mismatch := Cycle_Active AND Sel_Num <> 0 AND Sel_Num <> Recipe_No;
+`,
+  tests: [
+    { name: 'Nothing selected, then Temper, then Harden; cycle holds it', steps: [[2, {}], [2, { Sel_2: true }], [2, { Sel_2: false, Sel_1: true }], [2, { Cycle_Active: true }], [2, { Cycle_Active: false }]] },
+    { name: 'Knob moved mid-cycle, between positions, two contacts; a fault never clears the recipe', hidden: true, steps: [[2, { Sel_1: true }], [2, { Cycle_Active: true }], [2, { Sel_1: false, Sel_3: true }], [2, { Sel_3: false }], [2, { Sel_1: true, Sel_3: true }], [2, { Cycle_Active: false }], [2, { Sel_1: false, Sel_3: false }], [2, { Sel_3: true }], [2, { Sel_2: true }]] },
+    { name: 'Cycle started with no selection loads nothing', hidden: true, steps: [[2, { Cycle_Active: true }], [2, { Sel_2: true }], [2, { Cycle_Active: false }], [2, { Cycle_Active: true, Sel_2: false, Sel_1: true }], [2, { Sel_1: false, Sel_2: true }]] }]
+},
+{
+  id: 'frozen-transmitter', title: 'Frozen transmitter (flatline) detection', diff: 'Medium', topics: ['Alarms', 'Timers', 'Analog'],
+  desc: `<p>A live flow transmitter on a running pump skid always wiggles a little. A signal that sits perfectly still usually means a frozen transmitter, a plugged impulse line or a stale value from a dropped I/O module, and the control loop is flying blind. Detect it.</p>
+<ul>
+<li>Keep a reference value <code>Ref_PV</code>. While <code>Running</code> is on, the signal has <b>moved</b> when <code>PV</code> differs from <code>Ref_PV</code> by <b>more than 0.5</b> (either direction). On that scan set <code>Ref_PV := PV</code> and restart the timer from zero. A change of exactly 0.5 is not movement.</li>
+<li>Compare against <code>Ref_PV</code>, <b>not</b> the previous scan. A slow, steady drift of a few hundredths per scan is a live signal, and it must reset the timer each time it has drifted more than 0.5 in total.</li>
+<li>If the signal has not moved for <b>10 s</b> (<code>Frz_Tmr</code>) while running, latch <code>Frozen_Alarm</code> and add 1 to <code>Frozen_Count</code> (once per latch).</li>
+<li>While <code>Running</code> is off, a still signal is normal: <code>Ref_PV</code> follows <code>PV</code>, the timer is held at zero and nothing new can alarm. A latched alarm is not cleared by stopping.</li>
+<li><code>Ack_PB</code> clears <code>Frozen_Alarm</code>, but only when the timer is not done (the signal has moved, or the skid is stopped). Acknowledging a signal that is still frozen does nothing.</li>
+</ul>
+<p class="note">Scan time is 250 ms. <code>Frz_Tmr</code> is a TONR, 10000 ms. One way to restart it: work out a <code>Moved</code> bit first, then enable the timer with <code>Running AND NOT Moved</code>, so it is disabled (and cleared) for the scan the signal moves.</p>`,
+  tags: [
+    { name: 'PV', type: 'REAL', dir: 'in', d: 'Flow transmitter, %' },
+    { name: 'Running', type: 'BOOL', dir: 'in', d: 'Pump running (flow expected)' },
+    { name: 'Ack_PB', type: 'BOOL', dir: 'in', d: 'Operator acknowledge' },
+    { name: 'Frozen_Alarm', type: 'BOOL', dir: 'out', d: 'Latched: no movement for 10 s' },
+    { name: 'Frozen_Count', type: 'DINT', dir: 'out', d: 'Times the alarm latched' },
+    { name: 'Ref_PV', type: 'REAL', dir: 'out', d: 'PV at the last movement' },
+    { name: 'Diff', type: 'REAL', dir: 'int', d: '|PV − Ref_PV|' },
+    { name: 'Moved', type: 'BOOL', dir: 'int', d: 'Signal moved this scan' },
+    { name: 'Frz_Tmr', type: 'FBD_TIMER', dir: 'int', d: 'TONR, 10000 ms' }],
+  starter: `Moved := 0;\nIF NOT Running THEN\n  Ref_PV := PV;\nELSE\n  // has PV moved more than 0.5 from Ref_PV?\nEND_IF;\n\nFrz_Tmr.PRE := 10000;\nFrz_Tmr.TimerEnable := Running AND NOT Moved;\nTONR(Frz_Tmr);\n`,
+  hints: ['Diff := ABS(PV - Ref_PV); then IF Diff > 0.5 THEN Moved := 1; Ref_PV := PV; END_IF. Ref_PV only changes when the signal has really moved, so small steps add up until they pass the band.', 'Put the acknowledge before the latch: IF Ack_PB AND NOT Frz_Tmr.DN THEN clear. Then IF Frz_Tmr.DN AND NOT Frozen_Alarm THEN latch and count, which can only be true for one scan per latch.'],
+  solution: `// has the signal moved since the reference was taken?
+Moved := 0;
+IF NOT Running THEN
+  Ref_PV := PV;
+ELSE
+  Diff := ABS(PV - Ref_PV);
+  IF Diff > 0.5 THEN
+    Moved := 1;
+    Ref_PV := PV;
+  END_IF;
+END_IF;
+
+// time how long it has sat still; a move clears the timer
+Frz_Tmr.PRE := 10000;
+Frz_Tmr.TimerEnable := Running AND NOT Moved;
+TONR(Frz_Tmr);
+
+// acknowledge only once the signal is alive again
+IF Ack_PB AND NOT Frz_Tmr.DN THEN
+  Frozen_Alarm := 0;
+END_IF;
+
+// latch and count once
+IF Frz_Tmr.DN AND NOT Frozen_Alarm THEN
+  Frozen_Alarm := 1;
+  Frozen_Count := Frozen_Count + 1;
+END_IF;
+`,
+  // 10 s = 40 scans; checks sit at least 8 scans from the alarm point
+  tests: (() => {
+    const ramp = (from, step, n, scans) => Array.from({ length: n }, (_, k) => [scans, { PV: from + step * (k + 1) }]);
+    return [
+    { name: 'Live signal, then it freezes; ack refused until it moves', dt: 250, steps: [[2, { PV: 50.0 }], [4, { Running: true }], [4, { PV: 51.0 }], [4, { PV: 50.0 }], [4, { PV: 51.0 }], [20, {}], [28, {}], [3, { Ack_PB: true }], [3, { Ack_PB: false }], [4, { PV: 52.0 }], [3, { Ack_PB: true }], [3, { Ack_PB: false }], [20, {}]] },
+    { name: 'Slow drift is alive; a wiggle of exactly 0.5 is frozen', hidden: true, dt: 250, steps: [[2, { PV: 40.0 }], [2, { Running: true }], ...ramp(40.0, 0.25, 20, 3), [2, {}], ...ramp(45.0, -0.25, 16, 3), [2, {}], [3, { PV: 60.0 }], [6, { PV: 60.5 }], [6, { PV: 60.0 }], [6, { PV: 60.5 }], [6, { PV: 60.0 }], [7, { PV: 60.5 }], [14, { PV: 60.0 }], [4, { PV: 60.25 }], [3, { Ack_PB: true }], [3, { Ack_PB: false, PV: 61.0 }], [3, { Ack_PB: true }], [3, { Ack_PB: false }]] },
+    { name: 'Stopped skid never alarms; stop keeps a latch; restart times from zero', hidden: true, dt: 250, steps: [[60, { PV: 30.0 }], [4, { PV: 30.0, Running: true }], [26, {}], [4, { Running: false }], [26, { Running: true }], [22, {}], [4, { Running: false }], [3, { Ack_PB: true }], [3, { Ack_PB: false, Running: true }], [30, {}], [15, {}], [3, { PV: 20.0 }], [50, {}], [3, { Ack_PB: true }], [3, { Ack_PB: false }]] }];
+  })()
 }
 ];
 

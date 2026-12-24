@@ -4212,6 +4212,127 @@ Cleaning := Step <> 0;
     { name: 'Demand starts the rows in turn; low DP finishes the gap and stops', dt: 100, steps: [[5, { Enable: true, DP_inH2O: 1.0 }], [5, { DP_inH2O: 3.0 }], [5, { DP_inH2O: 4.5 }], [25, {}], [28, {}], [25, { DP_inH2O: 3.0 }], [27, {}], [30, { DP_inH2O: 2.0 }], [40, {}]] },
     { name: 'Resumes at the next row, wraps 7 to 0, fan stop mid-pulse', hidden: true, dt: 100, steps: [[5, { Enable: true, DP_inH2O: 1.0 }], ...ep(3), ...ep(3), ...ep(3), [5, { DP_inH2O: 5.0 }], [3, { Enable: false }], [5, { Enable: true }], [30, {}], [40, { DP_inH2O: 2.0 }]] },
     { name: 'Hysteresis edges; a started pulse always finishes', hidden: true, dt: 100, steps: [[5, { Enable: true, DP_inH2O: 3.9 }], [5, { DP_inH2O: 4.0 }], [25, { DP_inH2O: 2.6 }], [26, {}], [2, { DP_inH2O: 2.5 }], [20, {}], [40, {}], [5, { DP_inH2O: 3.5 }]] }]; })()
+},
+// ---------------- 2026-12-23 ----------------
+{
+  id: 'recipe-selector', title: 'Furnace recipe select from a selector switch', diff: 'Easy', topics: ['CASE', 'Interlocks', 'Data handling'],
+  desc: `<p>A heat-treat furnace has a 3-position recipe selector on the operator panel. Each position closes its own contact: <code>Sel_1</code> (Harden), <code>Sel_2</code> (Temper), <code>Sel_3</code> (Anneal). Load the matching recipe into the furnace setpoints.</p>
+<table><tr><th>Recipe_No</th><th>Recipe</th><th>Temp_SP (°C)</th><th>Soak_Min</th></tr>
+<tr><td>1</td><td>Harden</td><td>850.0</td><td>30</td></tr>
+<tr><td>2</td><td>Temper</td><td>200.0</td><td>120</td></tr>
+<tr><td>3</td><td>Anneal</td><td>700.0</td><td>240</td></tr></table>
+<ul>
+<li><code>Sel_Num</code> is 1, 2 or 3 when <b>exactly one</b> contact is made, otherwise 0. <code>Sel_Fault</code> is on whenever <code>Sel_Num</code> is 0 (no contact, as when the knob is between positions, or two contacts at once from a bad switch or wiring).</li>
+<li>When the furnace is <b>not</b> in a cycle (<code>Cycle_Active</code> off) and <code>Sel_Num</code> is valid, load it into <code>Recipe_No</code>, <code>Temp_SP</code> and <code>Soak_Min</code>.</li>
+<li>During a cycle the recipe is <b>frozen</b>: moving the knob changes nothing. A fault also changes nothing: the last good recipe stays loaded, it is never cleared to 0.</li>
+<li><code>Sel_Mismatch</code> warns the operator: on while <code>Cycle_Active</code> is on and the knob is on a valid position that differs from <code>Recipe_No</code>.</li>
+<li>At power-up nothing is loaded: <code>Recipe_No</code> = 0, <code>Temp_SP</code> = 0.0, <code>Soak_Min</code> = 0.</li>
+</ul>`,
+  tags: [
+    { name: 'Sel_1', type: 'BOOL', dir: 'in', d: 'Selector position 1, Harden' },
+    { name: 'Sel_2', type: 'BOOL', dir: 'in', d: 'Selector position 2, Temper' },
+    { name: 'Sel_3', type: 'BOOL', dir: 'in', d: 'Selector position 3, Anneal' },
+    { name: 'Cycle_Active', type: 'BOOL', dir: 'in', d: 'Furnace cycle running' },
+    { name: 'Recipe_No', type: 'DINT', dir: 'out', d: 'Loaded recipe (0 = none)' },
+    { name: 'Temp_SP', type: 'REAL', dir: 'out', d: 'Furnace setpoint, °C' },
+    { name: 'Soak_Min', type: 'DINT', dir: 'out', d: 'Soak time, minutes' },
+    { name: 'Sel_Fault', type: 'BOOL', dir: 'out', d: 'No position or more than one' },
+    { name: 'Sel_Mismatch', type: 'BOOL', dir: 'out', d: 'Knob moved during a cycle' },
+    { name: 'Sel_Num', type: 'DINT', dir: 'int', d: 'Decoded knob position, 0 = invalid' }],
+  starter: `// decode the knob: exactly one contact made\nIF Sel_1 AND NOT Sel_2 AND NOT Sel_3 THEN\n  Sel_Num := 1;\n// ...\nEND_IF;\n\n// load only when it is safe\n`,
+  hints: ['Decode with IF / ELSIF and finish with ELSE Sel_Num := 0. Each branch checks that its own contact is made AND the other two are not, so two contacts at once falls through to the ELSE.', 'Put the whole load inside IF NOT Cycle_Active AND Sel_Num <> 0 THEN ... END_IF, with a CASE Recipe_No OF inside for the setpoints. Write no ELSE: when the IF is false nothing is written, so the last recipe is held.'],
+  solution: `// decode the knob: exactly one contact made
+IF Sel_1 AND NOT Sel_2 AND NOT Sel_3 THEN
+  Sel_Num := 1;
+ELSIF Sel_2 AND NOT Sel_1 AND NOT Sel_3 THEN
+  Sel_Num := 2;
+ELSIF Sel_3 AND NOT Sel_1 AND NOT Sel_2 THEN
+  Sel_Num := 3;
+ELSE
+  Sel_Num := 0;
+END_IF;
+Sel_Fault := Sel_Num = 0;
+
+// load only between cycles, and only a good selection
+IF NOT Cycle_Active AND Sel_Num <> 0 THEN
+  Recipe_No := Sel_Num;
+  CASE Recipe_No OF
+    1: Temp_SP := 850.0;
+       Soak_Min := 30;
+    2: Temp_SP := 200.0;
+       Soak_Min := 120;
+    3: Temp_SP := 700.0;
+       Soak_Min := 240;
+  END_CASE;
+END_IF;
+
+// knob moved to another recipe mid-cycle
+Sel_Mismatch := Cycle_Active AND Sel_Num <> 0 AND Sel_Num <> Recipe_No;
+`,
+  tests: [
+    { name: 'Nothing selected, then Temper, then Harden; cycle holds it', steps: [[2, {}], [2, { Sel_2: true }], [2, { Sel_2: false, Sel_1: true }], [2, { Cycle_Active: true }], [2, { Cycle_Active: false }]] },
+    { name: 'Knob moved mid-cycle, between positions, two contacts; a fault never clears the recipe', hidden: true, steps: [[2, { Sel_1: true }], [2, { Cycle_Active: true }], [2, { Sel_1: false, Sel_3: true }], [2, { Sel_3: false }], [2, { Sel_1: true, Sel_3: true }], [2, { Cycle_Active: false }], [2, { Sel_1: false, Sel_3: false }], [2, { Sel_3: true }], [2, { Sel_2: true }]] },
+    { name: 'Cycle started with no selection loads nothing', hidden: true, steps: [[2, { Cycle_Active: true }], [2, { Sel_2: true }], [2, { Cycle_Active: false }], [2, { Cycle_Active: true, Sel_2: false, Sel_1: true }], [2, { Sel_1: false, Sel_2: true }]] }]
+},
+{
+  id: 'frozen-transmitter', title: 'Frozen transmitter (flatline) detection', diff: 'Medium', topics: ['Alarms', 'Timers', 'Analog'],
+  desc: `<p>A live flow transmitter on a running pump skid always wiggles a little. A signal that sits perfectly still usually means a frozen transmitter, a plugged impulse line or a stale value from a dropped I/O module, and the control loop is flying blind. Detect it.</p>
+<ul>
+<li>Keep a reference value <code>Ref_PV</code>. While <code>Running</code> is on, the signal has <b>moved</b> when <code>PV</code> differs from <code>Ref_PV</code> by <b>more than 0.5</b> (either direction). On that scan set <code>Ref_PV := PV</code> and restart the timer from zero. A change of exactly 0.5 is not movement.</li>
+<li>Compare against <code>Ref_PV</code>, <b>not</b> the previous scan. A slow, steady drift of a few hundredths per scan is a live signal, and it must reset the timer each time it has drifted more than 0.5 in total.</li>
+<li>If the signal has not moved for <b>10 s</b> (<code>Frz_Tmr</code>) while running, latch <code>Frozen_Alarm</code> and add 1 to <code>Frozen_Count</code> (once per latch).</li>
+<li>While <code>Running</code> is off, a still signal is normal: <code>Ref_PV</code> follows <code>PV</code>, the timer is held at zero and nothing new can alarm. A latched alarm is not cleared by stopping.</li>
+<li><code>Ack_PB</code> clears <code>Frozen_Alarm</code>, but only when the timer is not done (the signal has moved, or the skid is stopped). Acknowledging a signal that is still frozen does nothing.</li>
+</ul>
+<p class="note">Scan time is 250 ms. <code>Frz_Tmr</code> is a TONR, 10000 ms. One way to restart it: work out a <code>Moved</code> bit first, then enable the timer with <code>Running AND NOT Moved</code>, so it is disabled (and cleared) for the scan the signal moves.</p>`,
+  tags: [
+    { name: 'PV', type: 'REAL', dir: 'in', d: 'Flow transmitter, %' },
+    { name: 'Running', type: 'BOOL', dir: 'in', d: 'Pump running (flow expected)' },
+    { name: 'Ack_PB', type: 'BOOL', dir: 'in', d: 'Operator acknowledge' },
+    { name: 'Frozen_Alarm', type: 'BOOL', dir: 'out', d: 'Latched: no movement for 10 s' },
+    { name: 'Frozen_Count', type: 'DINT', dir: 'out', d: 'Times the alarm latched' },
+    { name: 'Ref_PV', type: 'REAL', dir: 'out', d: 'PV at the last movement' },
+    { name: 'Diff', type: 'REAL', dir: 'int', d: '|PV − Ref_PV|' },
+    { name: 'Moved', type: 'BOOL', dir: 'int', d: 'Signal moved this scan' },
+    { name: 'Frz_Tmr', type: 'FBD_TIMER', dir: 'int', d: 'TONR, 10000 ms' }],
+  starter: `Moved := 0;\nIF NOT Running THEN\n  Ref_PV := PV;\nELSE\n  // has PV moved more than 0.5 from Ref_PV?\nEND_IF;\n\nFrz_Tmr.PRE := 10000;\nFrz_Tmr.TimerEnable := Running AND NOT Moved;\nTONR(Frz_Tmr);\n`,
+  hints: ['Diff := ABS(PV - Ref_PV); then IF Diff > 0.5 THEN Moved := 1; Ref_PV := PV; END_IF. Ref_PV only changes when the signal has really moved, so small steps add up until they pass the band.', 'Put the acknowledge before the latch: IF Ack_PB AND NOT Frz_Tmr.DN THEN clear. Then IF Frz_Tmr.DN AND NOT Frozen_Alarm THEN latch and count, which can only be true for one scan per latch.'],
+  solution: `// has the signal moved since the reference was taken?
+Moved := 0;
+IF NOT Running THEN
+  Ref_PV := PV;
+ELSE
+  Diff := ABS(PV - Ref_PV);
+  IF Diff > 0.5 THEN
+    Moved := 1;
+    Ref_PV := PV;
+  END_IF;
+END_IF;
+
+// time how long it has sat still; a move clears the timer
+Frz_Tmr.PRE := 10000;
+Frz_Tmr.TimerEnable := Running AND NOT Moved;
+TONR(Frz_Tmr);
+
+// acknowledge only once the signal is alive again
+IF Ack_PB AND NOT Frz_Tmr.DN THEN
+  Frozen_Alarm := 0;
+END_IF;
+
+// latch and count once
+IF Frz_Tmr.DN AND NOT Frozen_Alarm THEN
+  Frozen_Alarm := 1;
+  Frozen_Count := Frozen_Count + 1;
+END_IF;
+`,
+  // 10 s = 40 scans; checks sit at least 8 scans from the alarm point
+  tests: (() => {
+    const ramp = (from, step, n, scans) => Array.from({ length: n }, (_, k) => [scans, { PV: from + step * (k + 1) }]);
+    return [
+    { name: 'Live signal, then it freezes; ack refused until it moves', dt: 250, steps: [[2, { PV: 50.0 }], [4, { Running: true }], [4, { PV: 51.0 }], [4, { PV: 50.0 }], [4, { PV: 51.0 }], [20, {}], [28, {}], [3, { Ack_PB: true }], [3, { Ack_PB: false }], [4, { PV: 52.0 }], [3, { Ack_PB: true }], [3, { Ack_PB: false }], [20, {}]] },
+    { name: 'Slow drift is alive; a wiggle of exactly 0.5 is frozen', hidden: true, dt: 250, steps: [[2, { PV: 40.0 }], [2, { Running: true }], ...ramp(40.0, 0.25, 20, 3), [2, {}], ...ramp(45.0, -0.25, 16, 3), [2, {}], [3, { PV: 60.0 }], [6, { PV: 60.5 }], [6, { PV: 60.0 }], [6, { PV: 60.5 }], [6, { PV: 60.0 }], [7, { PV: 60.5 }], [14, { PV: 60.0 }], [4, { PV: 60.25 }], [3, { Ack_PB: true }], [3, { Ack_PB: false, PV: 61.0 }], [3, { Ack_PB: true }], [3, { Ack_PB: false }]] },
+    { name: 'Stopped skid never alarms; stop keeps a latch; restart times from zero', hidden: true, dt: 250, steps: [[60, { PV: 30.0 }], [4, { PV: 30.0, Running: true }], [26, {}], [4, { Running: false }], [26, { Running: true }], [22, {}], [4, { Running: false }], [3, { Ack_PB: true }], [3, { Ack_PB: false, Running: true }], [30, {}], [15, {}], [3, { PV: 20.0 }], [50, {}], [3, { Ack_PB: true }], [3, { Ack_PB: false }]] }];
+  })()
 }
 ];
 
@@ -4219,6 +4340,14 @@ PROBLEMS.push(...NEW);
 })();
 </script>
 <script>const EXPLAIN = {
+'recipe-selector': {
+  how: ['The decode demands exactly one contact: each branch checks its own contact made AND the other two open. No contact (knob between positions) and two contacts (a welded or miswired switch) both fall to the ELSE and give Sel_Num = 0, which is the fault.', 'The load is one IF with no ELSE. When a cycle is running or the knob is bad, nothing is written, so Recipe_No and the setpoints simply keep their last good values.', 'The CASE runs on Recipe_No only inside the load, so the setpoints always match the recipe number they were loaded with.', 'Sel_Mismatch is plain logic worked out after the load, so it is off between cycles (the knob just loaded) and on mid-cycle the moment the knob points somewhere else.'],
+  pitfalls: ['Loading straight from the knob with no Cycle_Active check, so bumping the selector mid-cycle changes the setpoint of a load already in the furnace.', 'Writing ELSE Recipe_No := 0 (or zeroing the setpoints) on a fault, so the knob passing between positions wipes out the recipe.', 'Decoding with IF Sel_1 ... ELSIF Sel_2 ... and not checking the other contacts, so two contacts at once quietly picks the lower recipe instead of faulting.']
+},
+'frozen-transmitter': {
+  how: ['Ref_PV is the value at the last real movement, not the last scan. Small steps add up against it, so a slow drift passes the 0.5 band every few steps and counts as alive.', 'Moved is worked out before the timer, and the timer is enabled with Running AND NOT Moved. A TONR clears when its enable drops, so the scan the signal moves restarts the 10 s from zero.', 'While stopped, Ref_PV follows PV and the timer is disabled, so a restart begins with a fresh reference and a full 10 s.', 'Ack is checked before the latch and only works when Frz_Tmr.DN is off, so a still-frozen signal cannot be acknowledged away. The latch IF includes NOT Frozen_Alarm, so the count goes up once per latch.'],
+  pitfalls: ['Comparing PV with its value on the previous scan. A slow drift changes by less than the band every scan, so a perfectly live signal is reported frozen.', 'Using >= 0.5 instead of > 0.5, so a signal that only bounces by exactly one band step is called alive.', 'Letting Ack_PB clear the alarm while the timer is still done, or counting every scan the timer is done instead of once per latch.']
+},
 'star-delta-starter': {
   how: ['The two timers are chained: Star_Tmr is enabled by Run_Latch and Gap_Tmr by Star_Tmr.DN. A TONR resets as soon as its enable drops, so any stop (button, overload or fault) clears both and the next start gets a full 5 s in star.', 'Star_K = Run_Latch AND NOT Star_Tmr.DN and Delta_K = Run_Latch AND Gap_Tmr.DN. Between Star_Tmr.DN coming on and Gap_Tmr.DN coming on, both are FALSE: that 0.5 s is the open transition, so the two contactors can never be closed on the same scan.', 'The welded-contactor check runs after the timers and before the outputs, and it drops Run_Latch in the same IF. On the scan the fault is found, Delta_K is worked out from a FALSE Run_Latch, so delta never gets even one scan across a welded star.', 'The reset is at the top and the fault check below it, so a reset cannot clear a fault that is found again on the same scan. Transfer_Fault is in the seal-in, so the pump stays off until it is reset and then needs a new start press.'],
   pitfalls: ['Closing delta the moment star drops (Delta_K := Star_Tmr.DN), with no dead time. Real contactors take tens of milliseconds to open, so the arc on the star contactor shorts the supply.', 'Using a retentive timer, or a latch that is not cleared on stop, so a restart after a stop in the star phase jumps straight to delta at full inrush.', 'Checking the star aux contact during the star phase, when it is meant to be closed, so every start faults; or not checking it at all, so delta closes onto a welded star.']
@@ -4600,6 +4729,14 @@ if (typeof module !== 'undefined') module.exports = EXPLAIN;
 </script>
 <script>(function () {
 const LADDER = {
+'recipe-selector': {
+  sol: `MOV(0,Sel_Num);\nXIC(Sel_1) XIO(Sel_2) XIO(Sel_3) MOV(1,Sel_Num);\nXIC(Sel_2) XIO(Sel_1) XIO(Sel_3) MOV(2,Sel_Num);\nXIC(Sel_3) XIO(Sel_1) XIO(Sel_2) MOV(3,Sel_Num);\nEQU(Sel_Num,0) OTE(Sel_Fault);\nXIO(Cycle_Active) NEQ(Sel_Num,0) MOV(Sel_Num,Recipe_No);\nEQU(Recipe_No,1) BST MOV(850.0,Temp_SP) NXB MOV(30,Soak_Min) BND;\nEQU(Recipe_No,2) BST MOV(200.0,Temp_SP) NXB MOV(120,Soak_Min) BND;\nEQU(Recipe_No,3) BST MOV(700.0,Temp_SP) NXB MOV(240,Soak_Min) BND;\nXIC(Cycle_Active) NEQ(Sel_Num,0) NEQ(Sel_Num,Recipe_No) OTE(Sel_Mismatch);`,
+  how: ['Rung 0 clears Sel_Num every scan and rungs 1–3 overwrite it only when exactly one contact is made, so any bad combination leaves 0. Rung 4 turns that 0 into the fault.', 'Rung 5 is the only place Recipe_No is written, and it needs XIO(Cycle_Active) and a good knob. When it is false the MOV does nothing and the old recipe stays.', 'Rungs 6–8 load the setpoints from Recipe_No with a parallel branch of two MOVs each. They run every scan, but Recipe_No only changes in rung 5, so the setpoints change only when a recipe is loaded. Rung 9 is the mid-cycle warning.']
+},
+'frozen-transmitter': {
+  sol: `XIO(Running) MOV(PV,Ref_PV);\nXIC(Running) CPT(Diff,ABS(PV-Ref_PV));\nXIC(Running) GRT(Diff,0.5) OTE(Moved);\nXIC(Moved) MOV(PV,Ref_PV);\nXIC(Running) XIO(Moved) TON(Frz_Tmr,10000,0);\nXIC(Ack_PB) XIO(Frz_Tmr.DN) OTU(Frozen_Alarm);\nXIC(Frz_Tmr.DN) XIO(Frozen_Alarm) BST OTL(Frozen_Alarm) NXB ADD(Frozen_Count,1,Frozen_Count) BND;`,
+  how: ['Rung 0 makes Ref_PV follow PV while stopped. Rungs 1 and 2 measure the distance from the reference with CPT and ABS and set Moved when it is over 0.5. Rung 3 takes a new reference only on a move.', 'Rung 4 is the stillness timer. XIO(Moved) drops the rung for the one scan the signal moves, which resets the TON, and XIC(Running) holds it at zero while stopped.', 'Rung 5 acknowledges only while the timer is not done. Rung 6 latches and counts in one output branch, and XIO(Frozen_Alarm) makes that true for a single scan per latch.']
+},
 'mov-travel-timeout': {
   sol: `XIC(Reset_PB) OTU(Travel_Fault);\nXIC(Open_PB) XIO(Close_PB) XIO(Close_Out) XIO(Open_LS) XIO(Travel_Fault) OTL(Open_Out);\nXIC(Close_PB) XIO(Open_PB) XIO(Open_Out) XIO(Closed_LS) XIO(Travel_Fault) OTL(Close_Out);\nBST XIC(Stop_PB) NXB XIC(Open_LS) BND OTU(Open_Out);\nBST XIC(Stop_PB) NXB XIC(Closed_LS) BND OTU(Close_Out);\nBST XIC(Open_Out) NXB XIC(Close_Out) BND TON(Travel_Tmr,8000,0);\nXIC(Travel_Tmr.DN) BST OTL(Travel_Fault) NXB OTU(Open_Out) NXB OTU(Close_Out) BND;\nMOV(0,Valve_Pos);\nXIC(Closed_LS) XIO(Open_LS) MOV(1,Valve_Pos);\nXIC(Open_LS) XIO(Closed_LS) MOV(2,Valve_Pos);\nXIC(Open_LS) XIC(Closed_LS) MOV(3,Valve_Pos);`,
   how: ['Rungs 1 and 2 OTL each contactor on a press, with the start checks in series: XIO of the other button, XIO of the other output (the reversing interlock), XIO of its own limit and XIO Travel_Fault.', 'Rungs 3 and 4 OTU them on Stop or at the limit. They come after the OTL rungs, so a stop wins on the same scan.', 'Rung 5 is a TON fed by either output, so it resets between strokes. Rung 6 latches the fault and unlatches both outputs in one output branch. Rungs 7–10 write a default 0 to Valve_Pos and overwrite it; each MOV rung checks both switches, so only one fires.']
