@@ -2625,6 +2625,163 @@ END_IF;
     { name: 'Slow drift is alive; a wiggle of exactly 0.5 is frozen', hidden: true, dt: 250, steps: [[2, { PV: 40.0 }], [2, { Running: true }], ...ramp(40.0, 0.25, 20, 3), [2, {}], ...ramp(45.0, -0.25, 16, 3), [2, {}], [3, { PV: 60.0 }], [6, { PV: 60.5 }], [6, { PV: 60.0 }], [6, { PV: 60.5 }], [6, { PV: 60.0 }], [7, { PV: 60.5 }], [14, { PV: 60.0 }], [4, { PV: 60.25 }], [3, { Ack_PB: true }], [3, { Ack_PB: false, PV: 61.0 }], [3, { Ack_PB: true }], [3, { Ack_PB: false }]] },
     { name: 'Stopped skid never alarms; stop keeps a latch; restart times from zero', hidden: true, dt: 250, steps: [[60, { PV: 30.0 }], [4, { PV: 30.0, Running: true }], [26, {}], [4, { Running: false }], [26, { Running: true }], [22, {}], [4, { Running: false }], [3, { Ack_PB: true }], [3, { Ack_PB: false, Running: true }], [30, {}], [15, {}], [3, { PV: 20.0 }], [50, {}], [3, { Ack_PB: true }], [3, { Ack_PB: false }]] }];
   })()
+},
+{
+  id: 'palletizer-pattern', title: 'Palletizer case placement (layer pattern)', diff: 'Medium', topics: ['Motion', 'Math', 'Counters'],
+  desc: `<p>A robot palletizer stacks cases 3 across and 2 deep, 6 cases per layer and 5 layers per pallet (30 cases). The robot asks the PLC where to put the <b>next</b> case. Count the cases and work out its place coordinates.</p>
+<ul>
+<li><code>Case_Count</code> is the number of cases on the pallet. Add 1 on each <b>rising edge</b> of <code>Place_Done</code> (a held signal counts once), but never past 30. <code>Pallet_Removed</code> sets it back to 0 and wins if both are on in the same scan.</li>
+<li>The next case is case number <code>Case_Count</code>, counting from 0. Its position in the layer is <code>Pos</code> = <code>Case_Count</code> MOD 6, and <code>Layer</code> (1–5) is the layer it goes on. In the layer, <code>Col</code> = <code>Pos</code> MOD 3 and <code>Row</code> = 0 for <code>Pos</code> 0–2, 1 for <code>Pos</code> 3–5.</li>
+<li>Even layers (2 and 4) are <b>mirrored</b> across the pallet so the stack interlocks: on those layers use <code>Col</code> := 2 − <code>Col</code>.</li>
+<li>Coordinates are case centres in mm from the pallet corner: <code>X_mm</code> = <code>Col</code> × 400 + 200, <code>Y_mm</code> = <code>Row</code> × 300 + 150, and <code>Z_mm</code> = <code>Layer</code> × 250 (the top of the case being placed).</li>
+<li>When <code>Case_Count</code> reaches 30, <code>Pallet_Full</code> turns on and <code>Layer</code>, <code>X_mm</code>, <code>Y_mm</code> and <code>Z_mm</code> are all 0, so the robot has nowhere to go.</li>
+</ul>
+<p class="note">Everything is DINT. You can avoid any question about how integer division rounds by subtracting the remainder first: (<code>Case_Count</code> − <code>Pos</code>) / 6 always divides exactly.</p>`,
+  tags: [
+    { name: 'Place_Done', type: 'BOOL', dir: 'in', d: 'Robot finished placing a case' },
+    { name: 'Pallet_Removed', type: 'BOOL', dir: 'in', d: 'Full pallet taken away' },
+    { name: 'Case_Count', type: 'DINT', dir: 'out', d: 'Cases on the pallet, 0–30' },
+    { name: 'Layer', type: 'DINT', dir: 'out', d: 'Layer of the next case, 1–5 (0 = full)' },
+    { name: 'X_mm', type: 'DINT', dir: 'out', d: 'Next case centre, X' },
+    { name: 'Y_mm', type: 'DINT', dir: 'out', d: 'Next case centre, Y' },
+    { name: 'Z_mm', type: 'DINT', dir: 'out', d: 'Next case top, Z' },
+    { name: 'Pallet_Full', type: 'BOOL', dir: 'out', d: '30 cases placed' },
+    { name: 'Pos', type: 'DINT', dir: 'int', d: 'Position in the layer, 0–5' },
+    { name: 'Row', type: 'DINT', dir: 'int', d: '0 or 1' },
+    { name: 'Col', type: 'DINT', dir: 'int', d: '0–2, after mirroring' },
+    { name: 'Place_Prev', type: 'BOOL', dir: 'int', d: 'Place_Done last scan' }],
+  starter: `// count each placed case once\nIF Place_Done AND NOT Place_Prev THEN\n  // ...\nEND_IF;\nPlace_Prev := Place_Done;\n\n// where does the next case go?\nPos := Case_Count MOD 6;\n`,
+  hints: ['Layer := (Case_Count - Pos) / 6 + 1 gives layer 1 for cases 0–5, layer 2 for cases 6–11 and so on. Row works the same way inside the layer: Row := (Pos - Col) / 3.', 'Test for an even layer with Layer MOD 2 = 0. Put the reset after the count so it wins, and check Case_Count < 30 in the count so a stray Place_Done on a full pallet is ignored.'],
+  solution: `// count each placed case once, never past a full pallet
+IF Place_Done AND NOT Place_Prev AND Case_Count < 30 THEN
+  Case_Count := Case_Count + 1;
+END_IF;
+Place_Prev := Place_Done;
+
+// a new pallet starts at zero
+IF Pallet_Removed THEN
+  Case_Count := 0;
+END_IF;
+
+Pallet_Full := Case_Count >= 30;
+
+IF Pallet_Full THEN
+  Layer := 0;
+  X_mm := 0;
+  Y_mm := 0;
+  Z_mm := 0;
+ELSE
+  // split the case number into layer, row and column
+  Pos := Case_Count MOD 6;
+  Layer := (Case_Count - Pos) / 6 + 1;
+  Col := Pos MOD 3;
+  Row := (Pos - Col) / 3;
+
+  // even layers are mirrored so the stack interlocks
+  IF Layer MOD 2 = 0 THEN
+    Col := 2 - Col;
+  END_IF;
+
+  X_mm := Col * 400 + 200;
+  Y_mm := Row * 300 + 150;
+  Z_mm := Layer * 250;
+END_IF;
+`,
+  tests: (() => {
+    const P = [[1, { Place_Done: true }], [1, { Place_Done: false }]];
+    const many = n => Array.from({ length: n }, () => P).flat();
+    return [
+    { name: 'First layer, then the mirrored second layer', steps: [[1, {}], ...many(8)] },
+    { name: 'Held signal counts once; full pallet ignores extra places; removal resets', hidden: true, steps: [[5, { Place_Done: true }], [1, { Place_Done: false }], [6, { Place_Done: true }], [1, { Place_Done: false }], [2, { Pallet_Removed: true }], [1, { Pallet_Removed: false }], ...many(17), ...many(13), ...many(3), [1, { Place_Done: true, Pallet_Removed: true }], [1, { Place_Done: false, Pallet_Removed: false }], ...many(2)] },
+    { name: 'Layers 3 and 4 alternate too', hidden: true, steps: [...many(19)] }];
+  })()
+},
+{
+  id: 'floating-actuator', title: 'Floating (3-point) actuator control with deadband', diff: 'Hard', topics: ['Process control', 'CASE', 'Timers'],
+  desc: `<p>A furnace combustion air damper has a floating actuator: an open relay, a close relay, and end limit switches but no position feedback. Steer the process value to the setpoint by pulsing it, the way a floating controller does.</p>
+<ul>
+<li><b>Step 0, evaluate</b> (only while <code>Enable</code> is on): <code>Err</code> := <code>SP</code> − <code>PV</code>. If <code>Err</code> &gt; 1.0 and the damper is not fully open (<code>Open_LS</code> off), go to step 1. If <code>Err</code> &lt; −1.0 and it is not fully closed (<code>Closed_LS</code> off), go to step 2. An error of exactly ±1.0 is inside the deadband: do nothing.</li>
+<li>When a pulse starts, add 1 to <code>Pulse_Count</code> and set its length <code>Pulse_ms</code> to |<code>Err</code>| × 100 ms, clamped to <b>250–2000 ms</b>. A pulse runs its full length even if <code>PV</code> changes during it.</li>
+<li><b>Step 1, opening</b>: <code>Open_Out</code> on. <b>Step 2, closing</b>: <code>Close_Out</code> on. Time the pulse with <code>Pulse_Tmr</code>. Go to step 3 when it is done, or straight away when the limit switch in that direction makes.</li>
+<li><b>Step 3, wait</b>: both outputs off for <b>3 s</b> (<code>Wait_Tmr</code>) so the process can respond, then back to step 0. Without the wait the controller keeps pushing before it can see the result and hunts.</li>
+<li><code>Enable</code> off: back to step 0 at once with both outputs off.</li>
+</ul>
+<p class="note">Scan time is 100 ms. <code>Pulse_Tmr</code> and <code>Wait_Tmr</code> are TONR timers. Set <code>Pulse_Tmr.PRE</code> from <code>Pulse_ms</code> every scan, and enable each timer only in its own steps so it is at zero when its step begins. Assigning a REAL to a DINT rounds it.</p>`,
+  tags: [
+    { name: 'Enable', type: 'BOOL', dir: 'in', d: 'Controller in auto' },
+    { name: 'SP', type: 'REAL', dir: 'in', d: 'Setpoint' },
+    { name: 'PV', type: 'REAL', dir: 'in', d: 'Process value' },
+    { name: 'Open_LS', type: 'BOOL', dir: 'in', d: 'Damper fully open' },
+    { name: 'Closed_LS', type: 'BOOL', dir: 'in', d: 'Damper fully closed' },
+    { name: 'Open_Out', type: 'BOOL', dir: 'out', d: 'Drive open relay' },
+    { name: 'Close_Out', type: 'BOOL', dir: 'out', d: 'Drive close relay' },
+    { name: 'Step', type: 'DINT', dir: 'out', d: '0 evaluate, 1 open, 2 close, 3 wait' },
+    { name: 'Pulse_ms', type: 'DINT', dir: 'out', d: 'Length of the last pulse' },
+    { name: 'Pulse_Count', type: 'DINT', dir: 'out', d: 'Pulses started (actuator wear)' },
+    { name: 'Err', type: 'REAL', dir: 'int', d: 'SP − PV' },
+    { name: 'Pulse_Tmr', type: 'FBD_TIMER', dir: 'int', d: 'TONR, PRE = Pulse_ms' },
+    { name: 'Wait_Tmr', type: 'FBD_TIMER', dir: 'int', d: 'TONR, 3000 ms' }],
+  starter: `IF NOT Enable THEN\n  Step := 0;\nEND_IF;\n\nPulse_Tmr.PRE := Pulse_ms;\nPulse_Tmr.TimerEnable := (Step = 1) OR (Step = 2);\nTONR(Pulse_Tmr);\n\nCASE Step OF\n  0: // evaluate\n  1: // opening\n  2: // closing\n  3: // wait\nEND_CASE;\n`,
+  hints: ['In step 0, pick the direction first, then IF Step <> 0 THEN work out Pulse_ms := ABS(Err) * 100.0, clamp it with two IFs, and count the pulse. Pulse_ms is only written when a pulse starts, so a PV change mid-pulse can\'t touch it.', 'Write the outputs after the CASE from Step alone: Open_Out := Step = 1; Close_Out := Step = 2. Then they can never both be on, and an Enable drop clears them on the same scan.'],
+  solution: `IF NOT Enable THEN
+  Step := 0;
+END_IF;
+
+// each timer runs only in its own steps, so it starts from zero
+Pulse_Tmr.PRE := Pulse_ms;
+Pulse_Tmr.TimerEnable := (Step = 1) OR (Step = 2);
+TONR(Pulse_Tmr);
+
+Wait_Tmr.PRE := 3000;
+Wait_Tmr.TimerEnable := Step = 3;
+TONR(Wait_Tmr);
+
+CASE Step OF
+  0: // evaluate: outside the deadband and not at the end stop?
+    IF Enable THEN
+      Err := SP - PV;
+      IF Err > 1.0 AND NOT Open_LS THEN
+        Step := 1;
+      ELSIF Err < -1.0 AND NOT Closed_LS THEN
+        Step := 2;
+      END_IF;
+      // a new pulse: length in proportion to the error, clamped
+      IF Step <> 0 THEN
+        Pulse_ms := ABS(Err) * 100.0;
+        IF Pulse_ms < 250 THEN
+          Pulse_ms := 250;
+        END_IF;
+        IF Pulse_ms > 2000 THEN
+          Pulse_ms := 2000;
+        END_IF;
+        Pulse_Count := Pulse_Count + 1;
+      END_IF;
+    END_IF;
+
+  1: // opening
+    IF Open_LS OR Pulse_Tmr.DN THEN
+      Step := 3;
+    END_IF;
+
+  2: // closing
+    IF Closed_LS OR Pulse_Tmr.DN THEN
+      Step := 3;
+    END_IF;
+
+  3: // let the process respond
+    IF Wait_Tmr.DN THEN
+      Step := 0;
+    END_IF;
+END_CASE;
+
+Open_Out := Step = 1;
+Close_Out := Step = 2;
+`,
+  // every checkpoint is at least 3 scans from a step change
+  tests: [
+    { name: 'Open pulse, wait, deadband, then a close pulse', dt: 100, steps: [[2, { SP: 50.0, PV: 50.0 }], [5, { Enable: true, PV: 42.0 }], [8, {}], [20, { PV: 49.5 }], [15, {}], [4, { PV: 60.0 }], [4, {}], [8, {}], [20, {}]] },
+    { name: 'Minimum and maximum pulse; a PV change mid-pulse does not cut it short', hidden: true, dt: 100, steps: [[5, { Enable: true, SP: 50.0, PV: 49.0 }], [9, { PV: 48.5 }], [5, { PV: 50.0 }], [30, {}], [4, { PV: 10.0 }], [5, { PV: 50.0 }], [8, {}], [10, {}]] },
+    { name: 'Limit switches block and end pulses; the wait stops hunting; Enable off', hidden: true, dt: 100, steps: [[2, { Enable: true, SP: 50.0, PV: 40.0, Open_LS: true }], [5, {}], [5, { Open_LS: false }], [3, {}], [4, { Open_LS: true }], [10, { Open_LS: false }], [15, {}], [8, {}], [3, { Enable: false }], [4, { Enable: true }], [5, { Enable: false }], [5, { Enable: true, PV: 60.0, Closed_LS: true }], [5, { Closed_LS: false }]] }]
 }
 ];
 
