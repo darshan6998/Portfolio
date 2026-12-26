@@ -2782,6 +2782,119 @@ Close_Out := Step = 2;
     { name: 'Open pulse, wait, deadband, then a close pulse', dt: 100, steps: [[2, { SP: 50.0, PV: 50.0 }], [5, { Enable: true, PV: 42.0 }], [8, {}], [20, { PV: 49.5 }], [15, {}], [4, { PV: 60.0 }], [4, {}], [8, {}], [20, {}]] },
     { name: 'Minimum and maximum pulse; a PV change mid-pulse does not cut it short', hidden: true, dt: 100, steps: [[5, { Enable: true, SP: 50.0, PV: 49.0 }], [9, { PV: 48.5 }], [5, { PV: 50.0 }], [30, {}], [4, { PV: 10.0 }], [5, { PV: 50.0 }], [8, {}], [10, {}]] },
     { name: 'Limit switches block and end pulses; the wait stops hunting; Enable off', hidden: true, dt: 100, steps: [[2, { Enable: true, SP: 50.0, PV: 40.0, Open_LS: true }], [5, {}], [5, { Open_LS: false }], [3, {}], [4, { Open_LS: true }], [10, { Open_LS: false }], [15, {}], [8, {}], [3, { Enable: false }], [4, { Enable: true }], [5, { Enable: false }], [5, { Enable: true, PV: 60.0, Closed_LS: true }], [5, { Closed_LS: false }]] }]
+},
+{
+  id: 'estop-reset-on-release', title: 'E-stop circuit reset on release (safety relay style)', diff: 'Easy', topics: ['Interlocks', 'Edge detection', 'Latching'],
+  desc: `<p>A conveyor's master control relay drops whenever an e-stop or the guard door opens. Like a real safety relay, it must <b>not</b> come back on by itself when the e-stop is pulled out again: the operator has to press and <b>release</b> <code>Reset_PB</code>. Resetting on the release means a button that is stuck, or taped down, can never reset the line.</p>
+<ul>
+<li><code>Chain_OK</code> is TRUE when <code>Estop_1_OK</code>, <code>Estop_2_OK</code> and <code>Guard_OK</code> are all TRUE (the devices are normally closed, so TRUE means healthy).</li>
+<li>Whenever <code>Chain_OK</code> is FALSE, <code>Safety_OK</code> turns off at once.</li>
+<li><code>Safety_OK</code> turns on only on the <b>falling edge</b> of <code>Reset_PB</code> (it was pressed last scan and is released now), and only if <code>Chain_OK</code> is TRUE on that scan. Pressing or holding the button does nothing.</li>
+<li><code>Safety_OK</code> starts off at power-up, so the line always needs a reset first.</li>
+<li><code>Reset_Lamp</code> is on when the chain is healthy but <code>Safety_OK</code> is off: "ready, press reset".</li>
+<li><code>Trip_Count</code> goes up by 1 each time <code>Safety_OK</code> is turned off by the chain. An e-stop pressed while it is already off is not a new trip.</li>
+</ul>`,
+  tags: [
+    { name: 'Estop_1_OK', type: 'BOOL', dir: 'in', d: 'E-stop 1 healthy (NC)' },
+    { name: 'Estop_2_OK', type: 'BOOL', dir: 'in', d: 'E-stop 2 healthy (NC)' },
+    { name: 'Guard_OK', type: 'BOOL', dir: 'in', d: 'Guard door closed' },
+    { name: 'Reset_PB', type: 'BOOL', dir: 'in', d: 'Reset push button' },
+    { name: 'Chain_OK', type: 'BOOL', dir: 'out', d: 'All devices healthy' },
+    { name: 'Safety_OK', type: 'BOOL', dir: 'out', d: 'Master control relay' },
+    { name: 'Reset_Lamp', type: 'BOOL', dir: 'out', d: 'Ready to reset' },
+    { name: 'Trip_Count', type: 'DINT', dir: 'out', d: 'Trips since power-up' },
+    { name: 'Reset_Prev', type: 'BOOL', dir: 'int', d: 'Reset_PB last scan' },
+    { name: 'Reset_Fall', type: 'BOOL', dir: 'int', d: 'Released this scan' }],
+  starter: `Reset_Fall := Reset_Prev AND NOT Reset_PB;\nReset_Prev := Reset_PB;\n\nChain_OK := Estop_1_OK AND Estop_2_OK AND Guard_OK;\n\n// latch Safety_OK here\n`,
+  hints: ['Safety_OK := Chain_OK is the bug this problem is about: it restarts the conveyor the moment an e-stop is pulled out. Use IF NOT Chain_OK THEN clear it, ELSIF Reset_Fall THEN set it, and no ELSE, so it holds.', 'Count the trip inside the NOT Chain_OK branch, but only IF Safety_OK is still TRUE, before you clear it.'],
+  solution: `// falling edge: pressed last scan, released now
+Reset_Fall := Reset_Prev AND NOT Reset_PB;
+Reset_Prev := Reset_PB;
+
+Chain_OK := Estop_1_OK AND Estop_2_OK AND Guard_OK;
+
+IF NOT Chain_OK THEN
+  // a trip only counts if the relay was on
+  IF Safety_OK THEN
+    Trip_Count := Trip_Count + 1;
+  END_IF;
+  Safety_OK := 0;
+ELSIF Reset_Fall THEN
+  Safety_OK := 1;
+END_IF;
+
+Reset_Lamp := Chain_OK AND NOT Safety_OK;
+`,
+  tests: [
+    { name: 'Power-up, reset, e-stop, reset again', steps: [[1, { Estop_1_OK: true, Estop_2_OK: true, Guard_OK: true }], [1, { Reset_PB: true }], [1, { Reset_PB: false }], [2, { Estop_1_OK: false }], [2, { Estop_1_OK: true }], [1, { Reset_PB: true }], [1, { Reset_PB: false }]] },
+    { name: 'Reset only on release, and only with the chain healthy at that moment', hidden: true, steps: [[1, { Estop_1_OK: true, Estop_2_OK: true, Guard_OK: true }], [1, { Reset_PB: true }], [1, { Reset_PB: false }], [1, { Guard_OK: false }], [1, { Reset_PB: true }], [1, { Reset_PB: false }], [2, { Guard_OK: true }], [1, { Reset_PB: true }], [3, { Estop_2_OK: false }], [3, { Estop_2_OK: true }], [1, { Reset_PB: false }], [2, { Estop_1_OK: false, Estop_2_OK: false }], [1, { Estop_1_OK: true }], [1, { Estop_2_OK: true }]] },
+    { name: 'A held reset button does nothing until it is released', hidden: true, steps: [[1, { Reset_PB: true }], [1, { Estop_1_OK: true, Estop_2_OK: true, Guard_OK: true }], [5, {}], [1, { Reset_PB: false }], [2, {}]] }]
+},
+{
+  id: 'downtime-by-reason', title: 'Downtime by reason code and availability', diff: 'Medium', topics: ['Production tracking', 'Arrays', 'Edge detection'],
+  desc: `<p>The plant manager wants to know <b>why</b> the line stops. While <code>Line_Running</code> is FALSE, the line is down, and the operator picks a reason on the HMI: <code>Reason_Code</code> 1 = material, 2 = mechanical, 3 = electrical, 4 = changeover, 5 = quality. Any other value (0 before the operator has picked one, or junk from the HMI) counts as <b>unassigned</b>, bucket 0.</p>
+<ul>
+<li>Each scan, add <code>Scan_Time_ms</code> to <code>Run_ms</code> while running, or to <code>Down_ms[Bucket]</code> and to <code>Total_Down_ms</code> while down. The reason is read every scan, so if the operator changes it during a stop, the rest of that stop goes to the new reason.</li>
+<li><code>Down_Sec[Bucket]</code> = <code>Down_ms[Bucket]</code> / 1000 in whole seconds (truncated), updated as that bucket grows.</li>
+<li>On each TRUE→FALSE of <code>Line_Running</code>, add 1 to <code>Stop_Count[Bucket]</code>, using the reason on that scan. A long stop is one stop.</li>
+<li><code>Avail_Pct</code> = <code>Run_ms</code> × 100 / (<code>Run_ms</code> + <code>Total_Down_ms</code>), as a REAL, worked out every scan. Use 0.0 when both are zero.</li>
+<li><code>Shift_Reset</code> clears every array element, <code>Run_ms</code> and <code>Total_Down_ms</code>, and nothing accumulates on that scan.</li>
+</ul>
+<p class="note">Index an array with a value that came from an HMI and is out of range, and a real controller takes a major fault (Type 4, Code 83) and stops the whole line. Check the code before you use it as a subscript.</p>`,
+  tags: [
+    { name: 'Line_Running', type: 'BOOL', dir: 'in', d: 'Line in production' },
+    { name: 'Reason_Code', type: 'DINT', dir: 'in', d: 'From the HMI, 1..5' },
+    { name: 'Scan_Time_ms', type: 'DINT', dir: 'in', d: 'Task period' },
+    { name: 'Shift_Reset', type: 'BOOL', dir: 'in', d: 'Start of shift' },
+    { name: 'Down_Sec', type: 'DINT', dim: 6, dir: 'out', d: 'ARRAY[0..5], whole seconds per reason' },
+    { name: 'Stop_Count', type: 'DINT', dim: 6, dir: 'out', d: 'ARRAY[0..5], stops per reason' },
+    { name: 'Avail_Pct', type: 'REAL', dir: 'out', d: 'Availability %' },
+    { name: 'Down_ms', type: 'DINT', dim: 6, dir: 'int', d: 'ARRAY[0..5], ms per reason' },
+    { name: 'Run_ms', type: 'DINT', dir: 'int', d: '' },
+    { name: 'Total_Down_ms', type: 'DINT', dir: 'int', d: '' },
+    { name: 'Bucket', type: 'DINT', dir: 'int', d: 'Checked reason, 0..5' },
+    { name: 'Run_Prev', type: 'BOOL', dir: 'int', d: 'Line_Running last scan' },
+    { name: 'i', type: 'DINT', dir: 'int', d: 'Loop index' }],
+  starter: `// 1. pick Bucket: Reason_Code if it is 1..5, else 0\n\nIF Shift_Reset THEN\n  // 2. clear everything\nELSIF Line_Running THEN\n  // 3. running\nELSE\n  // 4. down: time and stops go in Bucket\nEND_IF;\nRun_Prev := Line_Running;\n`,
+  hints: ['IF Reason_Code >= 1 AND Reason_Code <= 5 THEN Bucket := Reason_Code; ELSE Bucket := 0; END_IF; Then only ever index with Bucket, never with Reason_Code.', 'In the down branch, Run_Prev is still last scan\'s value, so IF Run_Prev THEN is the falling edge. Multiply by 100.0 (a REAL) before you divide, or DINT division gives 0 for anything under 100 %.'],
+  solution: `// check the HMI value before it goes anywhere near a subscript
+IF Reason_Code >= 1 AND Reason_Code <= 5 THEN
+  Bucket := Reason_Code;
+ELSE
+  Bucket := 0;
+END_IF;
+
+IF Shift_Reset THEN
+  FOR i := 0 TO 5 DO
+    Down_ms[i] := 0;
+    Down_Sec[i] := 0;
+    Stop_Count[i] := 0;
+  END_FOR;
+  Run_ms := 0;
+  Total_Down_ms := 0;
+ELSIF Line_Running THEN
+  Run_ms := Run_ms + Scan_Time_ms;
+ELSE
+  Down_ms[Bucket] := Down_ms[Bucket] + Scan_Time_ms;
+  Down_Sec[Bucket] := Down_ms[Bucket] / 1000;
+  Total_Down_ms := Total_Down_ms + Scan_Time_ms;
+  // Run_Prev is still last scan's state: this is the falling edge
+  IF Run_Prev THEN
+    Stop_Count[Bucket] := Stop_Count[Bucket] + 1;
+  END_IF;
+END_IF;
+Run_Prev := Line_Running;
+
+IF Run_ms + Total_Down_ms > 0 THEN
+  Avail_Pct := Run_ms * 100.0 / (Run_ms + Total_Down_ms);
+ELSE
+  Avail_Pct := 0.0;
+END_IF;
+`,
+  tests: [
+    { name: 'Two stops, one reclassified mid-stop', dt: 250, steps: [[2, { Scan_Time_ms: 250, Line_Running: true }], [8, { Line_Running: false, Reason_Code: 2 }], [8, { Line_Running: true }], [6, { Line_Running: false, Reason_Code: 0 }], [2, { Reason_Code: 4 }], [4, {}], [4, { Line_Running: true }]] },
+    { name: 'Out-of-range codes go to bucket 0; a long stop counts once', hidden: true, dt: 250, steps: [[4, { Scan_Time_ms: 250, Line_Running: true }], [4, { Line_Running: false, Reason_Code: 9 }], [4, { Reason_Code: -1 }], [4, { Reason_Code: 5 }], [3, { Reason_Code: 6, Line_Running: true }], [12, { Line_Running: false }], [2, { Reason_Code: 32767 }]] },
+    { name: 'Shift reset, then long scans truncate to whole seconds', hidden: true, steps: [[3, { Scan_Time_ms: 400, Line_Running: true }], [3, { Line_Running: false, Reason_Code: 3 }], [1, { Shift_Reset: true }], [1, { Shift_Reset: false }], [1, { Scan_Time_ms: 1500 }], [1, {}], [4, { Line_Running: true }]] }]
 }
 ];
 
