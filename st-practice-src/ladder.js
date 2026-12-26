@@ -264,6 +264,10 @@ const LADDER = {
 'axis-homing': {
   sol: `XIC(Home_PB) ONS(PB_Prev) EQU(Step,0) BST MOV(10,Step) NXB OTU(Homed) NXB OTU(Home_Fault) BND;\nXIC(Stop_PB) MOV(0,Step);\nNEQ(Step,0) TON(Home_Tmr,10000,0);\nXIC(Home_Tmr.DN) BST MOV(0,Step) NXB OTL(Home_Fault) BND;\nEQU(Step,30) XIC(Home_LS) BST MOV(Enc_Count,Home_Offset) NXB OTL(Homed) NXB MOV(0,Step) BND;\nEQU(Step,20) XIO(Home_LS) MOV(30,Step);\nEQU(Step,10) XIC(Home_LS) MOV(20,Step);\nBST EQU(Step,10) NXB EQU(Step,30) BND OTE(Move_Rev);\nEQU(Step,20) OTE(Move_Fwd);\nBST EQU(Step,20) NXB EQU(Step,30) BND OTE(Slow_Speed);\nXIC(Homed) SUB(Enc_Count,Home_Offset,Position);\nXIO(Homed) MOV(0,Position);`,
   how: ['Rung 0 starts homing with an ONS ahead of EQU(Step,0), so its storage bit tracks the button every scan and a held button gives one start. Stop and the timeout come next, like the ST.', 'The step rungs are in reverse order (30, 20, 10). A MOV to the next step lands on a rung that has already run this scan, so the sequence moves one step per scan, exactly like the CASE.', 'The TON runs while Step is not 0 and resets whenever it returns there. The OTE rungs for the drive come after the step rungs, and Position is a SUB while homed and a MOV of 0 otherwise.']
+},
+'estop-reset-on-release': {
+  sol: `XIC(Reset_PB) OSF(Reset_Prev,Reset_Fall);\nXIC(Estop_1_OK) XIC(Estop_2_OK) XIC(Guard_OK) OTE(Chain_OK);\nXIO(Chain_OK) XIC(Safety_OK) ADD(Trip_Count,1,Trip_Count);\nXIO(Chain_OK) OTU(Safety_OK);\nXIC(Chain_OK) XIC(Reset_Fall) OTL(Safety_OK);\nXIC(Chain_OK) XIO(Safety_OK) OTE(Reset_Lamp);`,
+  how: ['Rung 0 is an OSF: Reset_Fall is on for the one scan the rung goes from true to false, which is the release of the button. Reset_Prev is its storage bit.', 'Rung 1 puts the three normally closed devices in series into Chain_OK. Rung 2 counts the trip before rung 3 unlatches Safety_OK, so XIC(Safety_OK) is only true on the first scan of a trip.', 'Rung 4 latches the relay on the release, with XIC(Chain_OK) in series so a release with the chain still open does nothing. OTL / OTU hold their state between rungs, which is the safety relay\'s memory. Rung 5 is the ready-to-reset lamp.']
 }
 };
 
