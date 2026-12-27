@@ -4603,7 +4603,127 @@ END_IF;
     { name: 'Two stops, one reclassified mid-stop', dt: 250, steps: [[2, { Scan_Time_ms: 250, Line_Running: true }], [8, { Line_Running: false, Reason_Code: 2 }], [8, { Line_Running: true }], [6, { Line_Running: false, Reason_Code: 0 }], [2, { Reason_Code: 4 }], [4, {}], [4, { Line_Running: true }]] },
     { name: 'Out-of-range codes go to bucket 0; a long stop counts once', hidden: true, dt: 250, steps: [[4, { Scan_Time_ms: 250, Line_Running: true }], [4, { Line_Running: false, Reason_Code: 9 }], [4, { Reason_Code: -1 }], [4, { Reason_Code: 5 }], [3, { Reason_Code: 6, Line_Running: true }], [12, { Line_Running: false }], [2, { Reason_Code: 32767 }]] },
     { name: 'Shift reset, then long scans truncate to whole seconds', hidden: true, steps: [[3, { Scan_Time_ms: 400, Line_Running: true }], [3, { Line_Running: false, Reason_Code: 3 }], [1, { Shift_Reset: true }], [1, { Shift_Reset: false }], [1, { Scan_Time_ms: 1500 }], [1, {}], [4, { Line_Running: true }]] }]
+},
+// ---------------- 2026-12-26 ----------------
+{
+  id: 'tank-level-alarms', title: 'Tank level HH / H / L / LL alarms with deadband', diff: 'Easy', topics: ['Alarms', 'Hysteresis', 'Bit manipulation'],
+  desc: `<p>A quench oil tank has one level transmitter, <code>Level_Pct</code> (0–100 %). Build the four standard level alarms, each with its own <b>3 % deadband</b> so an alarm does not chatter when the oil surface ripples right at a limit.</p>
+<table class="tt"><tr><th>Alarm</th><th>On when</th><th>Off when</th></tr>
+<tr><td><code>HH_Alarm</code></td><td>level &gt;= 90.0</td><td>level &lt; 87.0</td></tr>
+<tr><td><code>H_Alarm</code></td><td>level &gt;= 80.0</td><td>level &lt; 77.0</td></tr>
+<tr><td><code>L_Alarm</code></td><td>level &lt;= 20.0</td><td>level &gt; 23.0</td></tr>
+<tr><td><code>LL_Alarm</code></td><td>level &lt;= 10.0</td><td>level &gt; 13.0</td></tr></table>
+<ul>
+<li>Between its on and off limits, each alarm keeps whatever state it already had. All four start off at power-up.</li>
+<li><code>Fill_Permit</code> (the inlet valve may open) is TRUE unless <code>HH_Alarm</code> is on. <code>Pump_Permit</code> (the circulation pump may run) is TRUE unless <code>LL_Alarm</code> is on, so the pump never runs dry.</li>
+<li><code>Alarm_Word</code> goes to SCADA: bit 0 = HH, bit 1 = H, bit 2 = L, bit 3 = LL, every other bit 0. Example: H and HH on gives 3.</li>
+</ul>`,
+  tags: [
+    { name: 'Level_Pct', type: 'REAL', dir: 'in', d: 'Tank level, 0–100 %' },
+    { name: 'HH_Alarm', type: 'BOOL', dir: 'out', d: 'High-high' },
+    { name: 'H_Alarm', type: 'BOOL', dir: 'out', d: 'High' },
+    { name: 'L_Alarm', type: 'BOOL', dir: 'out', d: 'Low' },
+    { name: 'LL_Alarm', type: 'BOOL', dir: 'out', d: 'Low-low' },
+    { name: 'Fill_Permit', type: 'BOOL', dir: 'out', d: 'Inlet valve may open' },
+    { name: 'Pump_Permit', type: 'BOOL', dir: 'out', d: 'Pump may run' },
+    { name: 'Alarm_Word', type: 'DINT', dir: 'out', d: 'Bits 0..3 = HH, H, L, LL' }],
+  starter: `IF Level_Pct >= 90.0 THEN\n  HH_Alarm := 1;\nEND_IF;\n\n// H, L and LL the same way, each with its own off limit\n`,
+  hints: ['Each alarm is IF (on limit) THEN set ELSIF (off limit) THEN clear END_IF, with no ELSE. Writing HH_Alarm := Level_Pct >= 90.0 has no deadband at all.', 'Low alarms are the mirror image: on at <= the limit, off at > the limit plus 3. Build Alarm_Word by clearing it to 0, then writing Alarm_Word.0 … Alarm_Word.3.'],
+  solution: `// high alarms: on at the limit, off 3 % below it
+IF Level_Pct >= 90.0 THEN
+  HH_Alarm := 1;
+ELSIF Level_Pct < 87.0 THEN
+  HH_Alarm := 0;
+END_IF;
+
+IF Level_Pct >= 80.0 THEN
+  H_Alarm := 1;
+ELSIF Level_Pct < 77.0 THEN
+  H_Alarm := 0;
+END_IF;
+
+// low alarms: on at the limit, off 3 % above it
+IF Level_Pct <= 20.0 THEN
+  L_Alarm := 1;
+ELSIF Level_Pct > 23.0 THEN
+  L_Alarm := 0;
+END_IF;
+
+IF Level_Pct <= 10.0 THEN
+  LL_Alarm := 1;
+ELSIF Level_Pct > 13.0 THEN
+  LL_Alarm := 0;
+END_IF;
+
+Fill_Permit := NOT HH_Alarm;
+Pump_Permit := NOT LL_Alarm;
+
+// status word for SCADA, rebuilt every scan
+Alarm_Word := 0;
+Alarm_Word.0 := HH_Alarm;
+Alarm_Word.1 := H_Alarm;
+Alarm_Word.2 := L_Alarm;
+Alarm_Word.3 := LL_Alarm;
+`,
+  tests: [
+    { name: 'Fill to HH, then drain to LL', steps: [[2, { Level_Pct: 50.0 }], [2, { Level_Pct: 82.0 }], [2, { Level_Pct: 92.0 }], [2, { Level_Pct: 85.0 }], [2, { Level_Pct: 50.0 }], [2, { Level_Pct: 15.0 }], [2, { Level_Pct: 8.0 }], [2, { Level_Pct: 30.0 }]] },
+    { name: 'Inside the deadband the alarms hold', hidden: true, steps: [[2, { Level_Pct: 95.0 }], [2, { Level_Pct: 88.5 }], [2, { Level_Pct: 89.5 }], [2, { Level_Pct: 78.0 }], [2, { Level_Pct: 76.5 }], [2, { Level_Pct: 79.5 }], [2, { Level_Pct: 5.0 }], [2, { Level_Pct: 12.0 }], [2, { Level_Pct: 22.0 }], [2, { Level_Pct: 23.5 }]] },
+    { name: 'Exact limits: on at the limit, off only past the deadband', hidden: true, steps: [[2, { Level_Pct: 90.0 }], [2, { Level_Pct: 87.0 }], [2, { Level_Pct: 86.75 }], [2, { Level_Pct: 77.0 }], [2, { Level_Pct: 76.75 }], [2, { Level_Pct: 20.0 }], [2, { Level_Pct: 10.0 }], [2, { Level_Pct: 13.0 }], [2, { Level_Pct: 13.25 }], [2, { Level_Pct: 23.0 }], [2, { Level_Pct: 23.25 }]] }]
+},
+{
+  id: 'booster-assist-staging', title: 'Booster pump duty / assist staging on header pressure', diff: 'Medium', topics: ['Timers', 'Sequencing', 'Interlocks'],
+  desc: `<p>A cooling-water skid has a duty pump and an assist pump feeding one header. The duty pump runs whenever the skid is on. The assist pump is brought in when the duty pump can't hold pressure, and taken out when it is no longer needed. Delays on both stop it cycling on pressure swings.</p>
+<ul>
+<li><code>Duty_Run</code> = <code>System_On</code> AND NOT <code>Duty_Fault</code>.</li>
+<li><b>Assist start:</b> <code>Header_PSI</code> <b>below 50.0</b> without a break for <b>3 s</b> (use <code>Start_Tmr</code>). If the pressure comes back to 50.0 or more, even for one scan, the 3 s starts again from zero next time.</li>
+<li><b>Backup:</b> while <code>Duty_Fault</code> is TRUE (and <code>System_On</code>), the assist pump starts <b>at once</b>, with no delay, and it is not allowed to stop.</li>
+<li><b>Assist stop:</b> <code>Header_PSI</code> <b>above 65.0</b> without a break for <b>5 s</b> while the assist runs (use <code>Stop_Tmr</code>), and <code>Duty_Fault</code> FALSE. Between 50 and 65 the assist keeps doing what it was doing. The stop timer keeps timing during a duty fault, so if the pressure has already been high for 5 s when the fault clears, the assist stops on that scan.</li>
+<li><code>System_On</code> FALSE stops both pumps at once and resets everything. The assist does not restart by itself when the skid comes back on: it needs a new start condition.</li>
+<li><code>Assist_Starts</code> adds 1 each time <code>Assist_Run</code> turns on.</li>
+</ul>
+<p class="note">Scan time is 250 ms.</p>`,
+  tags: [
+    { name: 'System_On', type: 'BOOL', dir: 'in', d: 'Skid enabled' },
+    { name: 'Header_PSI', type: 'REAL', dir: 'in', d: 'Header pressure' },
+    { name: 'Duty_Fault', type: 'BOOL', dir: 'in', d: 'Duty pump tripped' },
+    { name: 'Duty_Run', type: 'BOOL', dir: 'out', d: 'Duty pump starter' },
+    { name: 'Assist_Run', type: 'BOOL', dir: 'out', d: 'Assist pump starter' },
+    { name: 'Assist_Starts', type: 'DINT', dir: 'out', d: 'Assist starts since power-up' },
+    { name: 'Start_Tmr', type: 'FBD_TIMER', dir: 'int', d: 'TONR, 3 s low pressure' },
+    { name: 'Stop_Tmr', type: 'FBD_TIMER', dir: 'int', d: 'TONR, 5 s high pressure' }],
+  starter: `Duty_Run := System_On AND NOT Duty_Fault;\n\nStart_Tmr.PRE := 3000;\nStop_Tmr.PRE := 5000;\n`,
+  hints: ['Give each TONR an enable that is the whole condition: Start_Tmr while System_On, the pressure is below 50.0 and the assist is off; Stop_Tmr while the assist runs and the pressure is above 65.0. A TONR resets the moment its enable drops, which is exactly the "without a break" rule.', 'Then one IF: NOT System_On clears the assist; ELSIF NOT Assist_Run checks a start (Duty_Fault OR Start_Tmr.DN) and counts it; ELSIF Stop_Tmr.DN AND NOT Duty_Fault stops it.'],
+  solution: `Duty_Run := System_On AND NOT Duty_Fault;
+
+// low pressure, unbroken, while the assist is off
+Start_Tmr.PRE := 3000;
+Start_Tmr.TimerEnable := System_On AND Header_PSI < 50.0 AND NOT Assist_Run;
+TONR(Start_Tmr);
+
+// high pressure, unbroken, while the assist runs
+Stop_Tmr.PRE := 5000;
+Stop_Tmr.TimerEnable := Assist_Run AND Header_PSI > 65.0;
+TONR(Stop_Tmr);
+
+IF NOT System_On THEN
+  Assist_Run := 0;
+ELSIF NOT Assist_Run THEN
+  // a duty trip brings the assist in with no delay
+  IF Duty_Fault OR Start_Tmr.DN THEN
+    Assist_Run := 1;
+    Assist_Starts := Assist_Starts + 1;
+  END_IF;
+ELSIF Stop_Tmr.DN AND NOT Duty_Fault THEN
+  Assist_Run := 0;
+END_IF;
+`,
+  // checkpoints are at least 3 scans (0.75 s) from every timer transition
+  tests: [
+    { name: 'Pressure sags, assist comes in, then drops out', dt: 250, steps: [[4, { System_On: true, Header_PSI: 60.0 }], [6, { Header_PSI: 45.0 }], [12, {}], [8, { Header_PSI: 58.0 }], [10, { Header_PSI: 70.0 }], [16, {}], [6, {}]] },
+    { name: 'Short dips and short peaks do not add up', hidden: true, dt: 250, steps: [[4, { System_On: true, Header_PSI: 60.0 }], [8, { Header_PSI: 45.0 }], [4, { Header_PSI: 55.0 }], [8, { Header_PSI: 45.0 }], [4, { Header_PSI: 50.0 }], [16, {}], [16, { Header_PSI: 45.0 }], [12, { Header_PSI: 70.0 }], [4, { Header_PSI: 65.0 }], [12, { Header_PSI: 70.0 }], [24, {}]] },
+    { name: 'Duty trip: instant backup, no stop until it clears; skid off resets', hidden: true, dt: 250, steps: [[4, { System_On: true, Header_PSI: 60.0 }], [4, { Duty_Fault: true }], [24, { Header_PSI: 70.0 }], [4, { Duty_Fault: false }], [4, { System_On: false }], [4, { System_On: true, Header_PSI: 30.0 }], [12, {}], [4, { Duty_Fault: true }], [4, { System_On: false }], [6, { System_On: true, Duty_Fault: false, Header_PSI: 60.0 }]] }]
 }
+
 ];
 
 PROBLEMS.push(...NEW);
@@ -5009,6 +5129,14 @@ PROBLEMS.push(...NEW);
 'downtime-by-reason': {
   how: ['Bucket is the only subscript. It is Reason_Code when that is 1..5 and 0 otherwise, so a junk HMI value is counted as unassigned instead of faulting the controller.', 'Time is kept in milliseconds in DINTs and divided down to whole seconds for display, the same reason as a run-hours meter: adding a small step to a big REAL eventually stops changing it.', 'The stop count uses Run_Prev, which is still last scan\'s state inside the down branch, so it adds 1 only on the scan the line stops, using whatever reason is selected on that scan.', 'Availability multiplies by 100.0 first, which makes the whole expression REAL. The divide is guarded so the first scan after a shift reset does not divide by zero.'],
   pitfalls: ['Indexing Down_ms[Reason_Code] directly, so a 0 is fine but a 9 or a −1 from the HMI is a major fault that stops the line.', 'Adding to Stop_Count every scan the line is down instead of on the falling edge, so a long stop counts as dozens of stops.', 'Integer division for the percentage, Run_ms * 100 / total in DINT, or dividing before multiplying, which gives 0 until the line has run for the whole shift.']
+},
+'tank-level-alarms': {
+  how: ['Each alarm is a latch built from IF / ELSIF with no ELSE. The set test comes first, at the limit; the clear test is 3 % further back. In the gap between them nothing writes the bit, so it keeps its last state, and that gap is the deadband.', 'The low alarms are the mirror image of the high ones: set at <= the limit, cleared once the level is > the limit plus 3. Using >= / <= on the set side and strict < / > on the clear side is what the table asks for, so an alarm sitting exactly on 87.0 stays on.', 'The permits are just NOT of the safety alarm. They are written after the alarms, so on the scan HH comes in the inlet is blocked in the same scan, not one scan later.', 'Alarm_Word is cleared to 0 and then each bit is written, every scan. Clearing first guarantees bits 4..31 are always 0 and that a cleared alarm really clears its bit in the word SCADA reads.'],
+  pitfalls: ['HH_Alarm := Level_Pct >= 90.0, with no deadband, so the alarm drops at 89.5 and chatters as the surface ripples.', 'Using > instead of >= (or < instead of <=) on the set side, so a level sitting exactly on 90.0 or 10.0 never raises its alarm.', 'Clearing on <= 87.0 instead of < 87.0, or getting the low alarms\' direction backwards so they clear as the level falls.']
+},
+'booster-assist-staging': {
+  how: ['Each delay is a TONR whose enable is the whole condition, including the pump state. A TONR clears its ACC the scan its enable goes FALSE, so one scan at 50 psi throws away the time already counted: that is what "without a break" means.', 'Start_Tmr only times while the assist is off and Stop_Tmr only while it runs, so each one is at zero when it is needed and the other one cannot be left done from an earlier cycle.', 'The IF puts NOT System_On first, so the skid switch always wins. The start branch is only reached with the assist off and counts the start in the same place it sets Assist_Run, so a start is counted once.', 'Duty_Fault appears twice: as an instant start with no timer, and as a block on the stop. The stop timer is not blocked by the fault, so once the duty pump is healthy again the assist drops out as soon as the pressure has been high for 5 s.'],
+  pitfalls: ['A timer that keeps its time across a pressure recovery (retentive, or never reset), so two short dips of 2 s each add up and start the assist.', 'Letting the stop timer run the assist off during a duty trip, which leaves the header with no pump at all.', 'Restarting the assist when the skid comes back on because Assist_Run was never cleared, or counting a start every scan the start condition is true.']
 }
 };
 if (typeof module !== 'undefined') module.exports = EXPLAIN;
@@ -5283,6 +5411,14 @@ const LADDER = {
 'estop-reset-on-release': {
   sol: `XIC(Reset_PB) OSF(Reset_Prev,Reset_Fall);\nXIC(Estop_1_OK) XIC(Estop_2_OK) XIC(Guard_OK) OTE(Chain_OK);\nXIO(Chain_OK) XIC(Safety_OK) ADD(Trip_Count,1,Trip_Count);\nXIO(Chain_OK) OTU(Safety_OK);\nXIC(Chain_OK) XIC(Reset_Fall) OTL(Safety_OK);\nXIC(Chain_OK) XIO(Safety_OK) OTE(Reset_Lamp);`,
   how: ['Rung 0 is an OSF: Reset_Fall is on for the one scan the rung goes from true to false, which is the release of the button. Reset_Prev is its storage bit.', 'Rung 1 puts the three normally closed devices in series into Chain_OK. Rung 2 counts the trip before rung 3 unlatches Safety_OK, so XIC(Safety_OK) is only true on the first scan of a trip.', 'Rung 4 latches the relay on the release, with XIC(Chain_OK) in series so a release with the chain still open does nothing. OTL / OTU hold their state between rungs, which is the safety relay\'s memory. Rung 5 is the ready-to-reset lamp.']
+},
+'tank-level-alarms': {
+  sol: `GEQ(Level_Pct,90.0) OTL(HH_Alarm);\nLES(Level_Pct,87.0) OTU(HH_Alarm);\nGEQ(Level_Pct,80.0) OTL(H_Alarm);\nLES(Level_Pct,77.0) OTU(H_Alarm);\nLEQ(Level_Pct,20.0) OTL(L_Alarm);\nGRT(Level_Pct,23.0) OTU(L_Alarm);\nLEQ(Level_Pct,10.0) OTL(LL_Alarm);\nGRT(Level_Pct,13.0) OTU(LL_Alarm);\nXIO(HH_Alarm) OTE(Fill_Permit);\nXIO(LL_Alarm) OTE(Pump_Permit);\nCLR(Alarm_Word);\nXIC(HH_Alarm) OTE(Alarm_Word.0);\nXIC(H_Alarm) OTE(Alarm_Word.1);\nXIC(L_Alarm) OTE(Alarm_Word.2);\nXIC(LL_Alarm) OTE(Alarm_Word.3);`,
+  how: ['Rungs 0–7 are four OTL / OTU pairs. A compare at the limit latches the alarm and a compare 3 % back unlatches it. Between the two neither rung is true, so the latch holds: that is the deadband.', 'Rungs 8 and 9 are the permits: an XIO of the safety alarm into an OTE, so the permit drops on the same scan the alarm comes in.', 'Rung 10 CLRs the whole word, then rungs 11–14 write one bit each with OTE(Alarm_Word.n). Clearing first keeps the unused bits at 0.']
+},
+'booster-assist-staging': {
+  sol: `XIC(System_On) XIO(Duty_Fault) OTE(Duty_Run);\nXIC(System_On) LES(Header_PSI,50.0) XIO(Assist_Run) TON(Start_Tmr,3000,0);\nXIC(Assist_Run) GRT(Header_PSI,65.0) TON(Stop_Tmr,5000,0);\nXIC(Assist_Run) XIC(Stop_Tmr.DN) XIO(Duty_Fault) OTU(Assist_Run);\nXIC(System_On) XIO(Assist_Run) BST XIC(Duty_Fault) NXB XIC(Start_Tmr.DN) BND BST OTL(Assist_Run) NXB ADD(Assist_Starts,1,Assist_Starts) BND;\nXIO(System_On) OTU(Assist_Run);`,
+  how: ['Rungs 1 and 2 are TONs with the whole condition in series in front of them. A TON resets the scan its rung goes false, so a single scan of good pressure starts the delay over.', 'Rung 3 is the stop: assist running, stop timer done, and XIO Duty_Fault so a duty trip holds the assist on. It comes before the start rung, and the start rung cannot fire on the same scan because Start_Tmr was held reset while the assist ran.', 'Rung 4 starts on a duty fault OR the start timer (two contacts in parallel), and latches and counts in one output branch. XIO Assist_Run makes it true for one scan only. Rung 5 drops the assist whenever the skid is off.']
 }
 };
 
