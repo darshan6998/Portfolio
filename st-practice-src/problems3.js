@@ -3014,6 +3014,132 @@ END_IF;
     { name: 'Pressure sags, assist comes in, then drops out', dt: 250, steps: [[4, { System_On: true, Header_PSI: 60.0 }], [6, { Header_PSI: 45.0 }], [12, {}], [8, { Header_PSI: 58.0 }], [10, { Header_PSI: 70.0 }], [16, {}], [6, {}]] },
     { name: 'Short dips and short peaks do not add up', hidden: true, dt: 250, steps: [[4, { System_On: true, Header_PSI: 60.0 }], [8, { Header_PSI: 45.0 }], [4, { Header_PSI: 55.0 }], [8, { Header_PSI: 45.0 }], [4, { Header_PSI: 50.0 }], [16, {}], [16, { Header_PSI: 45.0 }], [12, { Header_PSI: 70.0 }], [4, { Header_PSI: 65.0 }], [12, { Header_PSI: 70.0 }], [24, {}]] },
     { name: 'Duty trip: instant backup, no stop until it clears; skid off resets', hidden: true, dt: 250, steps: [[4, { System_On: true, Header_PSI: 60.0 }], [4, { Duty_Fault: true }], [24, { Header_PSI: 70.0 }], [4, { Duty_Fault: false }], [4, { System_On: false }], [4, { System_On: true, Header_PSI: 30.0 }], [12, {}], [4, { Duty_Fault: true }], [4, { System_On: false }], [6, { System_On: true, Duty_Fault: false, Header_PSI: 60.0 }]] }]
+},
+{
+  id: 'min-flow-recirc', title: 'Pump minimum-flow recirculation valve', diff: 'Easy', topics: ['Hysteresis', 'Interlocks', 'Counters'],
+  desc: `<p>A centrifugal process pump overheats if it runs dead-headed. A <b>recirculation valve</b> sends flow back to the suction tank whenever the forward flow is too low. Write the valve logic.</p>
+<ul>
+<li><code>Recirc_Open</code> TRUE opens the valve. When <code>Pump_Running</code> is FALSE the valve is held <b>open</b>, so the pump is always protected on its next start.</li>
+<li>While the pump runs: open when <code>Flow_GPM</code> is <b>below 40.0</b>, close when it is <b>above 60.0</b>. From 40.0 to 60.0 (both included) the valve keeps its last position.</li>
+<li><code>Recirc_Opens</code> adds 1 each time the valve <b>opens while the pump is running</b> (a low-flow event). Opening because the pump stopped is not counted, and a pump that starts with the valve already open is not a new event.</li>
+<li><code>Low_Flow_Alarm</code> is TRUE while the pump runs with <code>Flow_GPM</code> below 10.0 (the recirc line itself is blocked or the suction is starved).</li>
+<li>At power-up every output is FALSE / 0.</li>
+</ul>`,
+  tags: [
+    { name: 'Pump_Running', type: 'BOOL', dir: 'in', d: 'Motor starter aux contact' },
+    { name: 'Flow_GPM', type: 'REAL', dir: 'in', d: 'Forward flow, GPM' },
+    { name: 'Recirc_Open', type: 'BOOL', dir: 'out', d: 'Recirculation valve solenoid' },
+    { name: 'Recirc_Opens', type: 'DINT', dir: 'out', d: 'Low-flow events since power-up' },
+    { name: 'Low_Flow_Alarm', type: 'BOOL', dir: 'out', d: 'Running with almost no flow' },
+    { name: 'Open_Prev', type: 'BOOL', dir: 'int', d: 'Recirc_Open last scan' }],
+  starter: `IF NOT Pump_Running THEN\n  Recirc_Open := 1;\nEND_IF;\n\n// open below 40, close above 60, hold in between\n`,
+  hints: ['One IF / ELSIF / ELSIF with no ELSE: pump stopped → open; flow < 40.0 → open; flow > 60.0 → close. Leaving out the ELSE is what makes the deadband hold.', 'For the count, compare Recirc_Open with its value from the last scan (Open_Prev) and only count when Pump_Running is TRUE. Save Open_Prev at the end of the routine.'],
+  solution: `// pump stopped: fail to open so the next start is protected
+IF NOT Pump_Running THEN
+  Recirc_Open := 1;
+ELSIF Flow_GPM < 40.0 THEN
+  Recirc_Open := 1;
+ELSIF Flow_GPM > 60.0 THEN
+  Recirc_Open := 0;
+END_IF;
+
+// count a low-flow event: valve opened while running
+IF Pump_Running AND Recirc_Open AND NOT Open_Prev THEN
+  Recirc_Opens := Recirc_Opens + 1;
+END_IF;
+Open_Prev := Recirc_Open;
+
+Low_Flow_Alarm := Pump_Running AND Flow_GPM < 10.0;
+`,
+  tests: [
+    { name: 'Start, flow builds, flow sags, stop', steps: [[2, {}], [2, { Pump_Running: true, Flow_GPM: 0.0 }], [2, { Flow_GPM: 30.0 }], [2, { Flow_GPM: 50.0 }], [2, { Flow_GPM: 70.0 }], [2, { Flow_GPM: 50.0 }], [2, { Flow_GPM: 35.0 }], [2, { Flow_GPM: 65.0 }], [2, { Pump_Running: false }]] },
+    { name: 'Deadband holds, exact limits do not switch', hidden: true, steps: [[2, { Pump_Running: true, Flow_GPM: 80.0 }], [2, { Flow_GPM: 40.0 }], [2, { Flow_GPM: 39.75 }], [2, { Flow_GPM: 60.0 }], [2, { Flow_GPM: 45.0 }], [2, { Flow_GPM: 60.25 }], [2, { Flow_GPM: 55.0 }], [2, { Flow_GPM: 9.5 }], [2, { Flow_GPM: 10.0 }]] },
+    { name: 'Only low-flow opens while running are counted', hidden: true, steps: [[2, { Pump_Running: true, Flow_GPM: 70.0 }], [2, { Pump_Running: false }], [2, { Pump_Running: true, Flow_GPM: 20.0 }], [2, { Flow_GPM: 70.0 }], [2, { Pump_Running: false, Flow_GPM: 0.0 }], [2, { Pump_Running: true, Flow_GPM: 70.0 }], [2, { Flow_GPM: 20.0 }], [2, { Flow_GPM: 70.0 }], [2, { Flow_GPM: 20.0 }]] }]
+},
+{
+  id: 'msg-handshake-retry', title: 'PLC-to-PLC message handshake with sequence number and retries', diff: 'Hard', topics: ['Comms', 'CASE', 'Timers', 'Edge detection'],
+  desc: `<p>A furnace PLC sends a setpoint to a remote quench PLC through produced / consumed tags. Because the link only copies data, the two sides use a handshake: every message carries a <b>sequence number</b>, and the remote echoes that number back with an acknowledge. Write the sender as a state machine in <code>Step</code>.</p>
+<table class="tt"><tr><th>Step</th><th>Meaning</th><th>Outputs</th></tr>
+<tr><td>0</td><td>Idle</td><td>all FALSE</td></tr>
+<tr><td>10</td><td>Message sent, waiting for the acknowledge</td><td><code>Tx_Valid</code></td></tr>
+<tr><td>15</td><td>Resend: one scan with <code>Tx_Valid</code> FALSE so the remote sees a new message, then back to 10</td><td>all FALSE</td></tr>
+<tr><td>20</td><td>Acknowledged</td><td><code>Done</code></td></tr>
+<tr><td>90</td><td>Failed: no acknowledge after 3 attempts</td><td><code>Error</code></td></tr></table>
+<ul>
+<li><b>Start:</b> only in step 0, on the <b>rising edge</b> of <code>Send_Req</code>: add 1 to <code>Tx_Seq</code>, copy <code>Cmd_Value</code> into <code>Tx_Data</code> (it must not change during the transaction, even if <code>Cmd_Value</code> does), set <code>Attempt</code> to 1 and go to step 10.</li>
+<li><b>Step 10:</b> the message is acknowledged only when <code>Remote_Ack</code> is TRUE <b>and</b> <code>Ack_Seq</code> equals <code>Tx_Seq</code>; then go to 20. An acknowledge with any other number is an old one and is ignored. <code>Resp_Tmr</code> times <b>1000 ms</b> while in step 10. If it is done with no good acknowledge: with <code>Attempt</code> below 3, add 1 to <code>Attempt</code> and go to 15; otherwise go to 90. An acknowledge wins over a timeout on the same scan.</li>
+<li><b>Abort:</b> if <code>Send_Req</code> goes FALSE in step 10 or 15, go straight back to 0 (no Done, no Error).</li>
+<li>Steps 20 and 90 hold until <code>Send_Req</code> is FALSE, then go to 0. Holding <code>Send_Req</code> on never sends a second message.</li>
+<li><code>Tx_Seq</code>, <code>Tx_Data</code> and <code>Attempt</code> keep their values after the transaction ends. The step moves at most once per scan.</li>
+</ul>
+<p class="note">Scan time is 100 ms.</p>`,
+  tags: [
+    { name: 'Send_Req', type: 'BOOL', dir: 'in', d: 'Rising edge sends Cmd_Value' },
+    { name: 'Cmd_Value', type: 'DINT', dir: 'in', d: 'Value to send' },
+    { name: 'Remote_Ack', type: 'BOOL', dir: 'in', d: 'Consumed from the remote' },
+    { name: 'Ack_Seq', type: 'DINT', dir: 'in', d: 'Sequence number the remote echoes' },
+    { name: 'Step', type: 'DINT', dir: 'out', d: '0, 10, 15, 20, 90' },
+    { name: 'Tx_Seq', type: 'DINT', dir: 'out', d: 'Sequence number of the current message' },
+    { name: 'Tx_Data', type: 'DINT', dir: 'out', d: 'Produced data' },
+    { name: 'Tx_Valid', type: 'BOOL', dir: 'out', d: 'Produced: message is valid' },
+    { name: 'Attempt', type: 'DINT', dir: 'out', d: '1..3' },
+    { name: 'Done', type: 'BOOL', dir: 'out', d: 'Acknowledged' },
+    { name: 'Error', type: 'BOOL', dir: 'out', d: 'Failed after 3 attempts' },
+    { name: 'Req_Prev', type: 'BOOL', dir: 'int', d: 'Send_Req last scan' },
+    { name: 'Req_Edge', type: 'BOOL', dir: 'int', d: 'One-scan start pulse' },
+    { name: 'Resp_Tmr', type: 'FBD_TIMER', dir: 'int', d: 'TONR, 1000 ms response timeout' }],
+  starter: `Resp_Tmr.PRE := 1000;\nResp_Tmr.TimerEnable := Step = 10;\nTONR(Resp_Tmr);\n\nCASE Step OF\n  0:  // wait for a rising edge of Send_Req\n  10: // ack, timeout or abort\nEND_CASE;\n`,
+  hints: ['Run the timer before the CASE with TimerEnable := Step = 10. Step 15 lasts one scan, and that one scan with the enable FALSE is what resets the timer for the next attempt.', 'In step 10 order the IF as: NOT Send_Req → 0; ELSIF Remote_Ack AND Ack_Seq = Tx_Seq → 20; ELSIF Resp_Tmr.DN → retry or fail. Checking only Remote_Ack completes a new message on the remote\'s old acknowledge.'],
+  solution: `// response timeout, only while waiting
+Resp_Tmr.PRE := 1000;
+Resp_Tmr.TimerEnable := Step = 10;
+TONR(Resp_Tmr);
+
+Req_Edge := Send_Req AND NOT Req_Prev;
+Req_Prev := Send_Req;
+
+CASE Step OF
+  0:
+    IF Req_Edge THEN
+      Tx_Seq := Tx_Seq + 1;
+      Tx_Data := Cmd_Value;   // latched for the whole transaction
+      Attempt := 1;
+      Step := 10;
+    END_IF;
+  10:
+    IF NOT Send_Req THEN
+      Step := 0;              // aborted
+    ELSIF Remote_Ack AND Ack_Seq = Tx_Seq THEN
+      Step := 20;             // only an ack for THIS message counts
+    ELSIF Resp_Tmr.DN THEN
+      IF Attempt < 3 THEN
+        Attempt := Attempt + 1;
+        Step := 15;
+      ELSE
+        Step := 90;
+      END_IF;
+    END_IF;
+  15:
+    IF NOT Send_Req THEN
+      Step := 0;
+    ELSE
+      Step := 10;             // resend, timer restarts from zero
+    END_IF;
+  20, 90:
+    IF NOT Send_Req THEN
+      Step := 0;
+    END_IF;
+END_CASE;
+
+Tx_Valid := Step = 10;
+Done := Step = 20;
+Error := Step = 90;
+`,
+  // timeouts land on scans 12, 24 and 36 after the request; checkpoints stay at least 5 scans away
+  tests: [
+    { name: 'One message acknowledged, then one that times out 3 times', dt: 100, steps: [[3, { Cmd_Value: 1234 }], [4, { Send_Req: true }], [3, { Remote_Ack: true, Ack_Seq: 1 }], [3, { Send_Req: false, Remote_Ack: false }], [5, { Send_Req: true, Cmd_Value: 77 }], [12, {}], [12, {}], [12, {}], [3, { Send_Req: false }]] },
+    { name: 'The remote still holds the old acknowledge', hidden: true, dt: 100, steps: [[3, { Send_Req: true, Cmd_Value: 5 }], [3, { Remote_Ack: true, Ack_Seq: 1 }], [3, { Send_Req: false }], [4, { Send_Req: true, Cmd_Value: 6 }], [4, { Cmd_Value: 99 }], [3, { Ack_Seq: 2 }], [3, { Send_Req: false, Remote_Ack: false }]] },
+    { name: 'Ack on the last attempt, held request, abort, attempt resets', hidden: true, dt: 100, steps: [[3, { Send_Req: true, Cmd_Value: 10 }], [26, {}], [3, { Remote_Ack: true, Ack_Seq: 1 }], [20, {}], [3, { Send_Req: false, Remote_Ack: false }], [5, { Send_Req: true, Cmd_Value: 11 }], [3, { Send_Req: false }], [3, { Send_Req: true, Cmd_Value: 12 }]] }]
 }
 
 ];
