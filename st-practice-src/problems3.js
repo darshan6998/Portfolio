@@ -3140,6 +3140,140 @@ Error := Step = 90;
     { name: 'One message acknowledged, then one that times out 3 times', dt: 100, steps: [[3, { Cmd_Value: 1234 }], [4, { Send_Req: true }], [3, { Remote_Ack: true, Ack_Seq: 1 }], [3, { Send_Req: false, Remote_Ack: false }], [5, { Send_Req: true, Cmd_Value: 77 }], [12, {}], [12, {}], [12, {}], [3, { Send_Req: false }]] },
     { name: 'The remote still holds the old acknowledge', hidden: true, dt: 100, steps: [[3, { Send_Req: true, Cmd_Value: 5 }], [3, { Remote_Ack: true, Ack_Seq: 1 }], [3, { Send_Req: false }], [4, { Send_Req: true, Cmd_Value: 6 }], [4, { Cmd_Value: 99 }], [3, { Ack_Seq: 2 }], [3, { Send_Req: false, Remote_Ack: false }]] },
     { name: 'Ack on the last attempt, held request, abort, attempt resets', hidden: true, dt: 100, steps: [[3, { Send_Req: true, Cmd_Value: 10 }], [26, {}], [3, { Remote_Ack: true, Ack_Seq: 1 }], [20, {}], [3, { Send_Req: false, Remote_Ack: false }], [5, { Send_Req: true, Cmd_Value: 11 }], [3, { Send_Req: false }], [3, { Send_Req: true, Cmd_Value: 12 }]] }]
+},
+{
+  id: 'prelube-permissive', title: 'Main drive pre-lube permissive with lube pressure trip', diff: 'Easy', topics: ['Interlocks', 'Timers', 'Latching'],
+  desc: `<p>A large gearbox drive must not turn until its lube oil pump has built pressure. Pressing start runs the lube pump first; the main motor follows once lube pressure is proven. Losing lube pressure while the main motor runs is a trip.</p>
+<ul>
+<li><code>Start_PB</code> latches <code>Run_Req</code>. <code>Stop_PB</code> is TRUE while pressed and drops it; Stop wins if both are pressed. Start is ignored while <code>Lube_Fault</code> is on.</li>
+<li><code>Lube_Pump</code> runs whenever <code>Run_Req</code> is on.</li>
+<li><code>Main_Motor</code> runs once <code>Lube_Press_OK</code> has been TRUE <b>without a break for 3 s</b> while <code>Run_Req</code> is on (use <code>Prelube_Tmr</code>). A pressure dip during pre-lube is not a fault: the 3 s simply starts again from zero.</li>
+<li>If <code>Lube_Press_OK</code> goes FALSE while <code>Main_Motor</code> is running, latch <code>Lube_Fault</code> and drop <code>Run_Req</code>, which stops both pumps.</li>
+<li><code>Reset_PB</code> clears <code>Lube_Fault</code>. Nothing restarts by itself: the operator must press start again.</li>
+</ul>
+<p class="note">Scan time is 250 ms.</p>`,
+  tags: [
+    { name: 'Start_PB', type: 'BOOL', dir: 'in', d: 'Momentary' },
+    { name: 'Stop_PB', type: 'BOOL', dir: 'in', d: 'TRUE while pressed' },
+    { name: 'Reset_PB', type: 'BOOL', dir: 'in', d: 'Fault reset' },
+    { name: 'Lube_Press_OK', type: 'BOOL', dir: 'in', d: 'Lube pressure switch made' },
+    { name: 'Lube_Pump', type: 'BOOL', dir: 'out', d: 'Lube pump starter' },
+    { name: 'Main_Motor', type: 'BOOL', dir: 'out', d: 'Main drive starter' },
+    { name: 'Lube_Fault', type: 'BOOL', dir: 'out', d: 'Latched: lube pressure lost while running' },
+    { name: 'Run_Req', type: 'BOOL', dir: 'int', d: 'Sealed-in run request' },
+    { name: 'Prelube_Tmr', type: 'FBD_TIMER', dir: 'int', d: 'TONR, 3 s proven pressure' }],
+  starter: `Prelube_Tmr.PRE := 3000;\n\n// Run_Req seal-in: start OR itself, AND NOT stop ...\n`,
+  hints: ['Enable the TONR with Run_Req AND Lube_Press_OK. A TONR clears the moment its enable drops, so any dip restarts the 3 s, and Main_Motor := Prelube_Tmr.DN.', 'Check for the trip with last scan\'s Main_Motor (before you recompute it) and NOT Lube_Press_OK, then put NOT Lube_Fault in the Run_Req seal-in so the trip also stops the lube pump and blocks Start.'],
+  solution: `// reset first, so a trip on the same scan still wins
+IF Reset_PB THEN
+  Lube_Fault := 0;
+END_IF;
+
+// pressure lost while the main motor was running (last scan's value)
+IF Main_Motor AND NOT Lube_Press_OK THEN
+  Lube_Fault := 1;
+END_IF;
+
+// seal-in: stop and fault both win over start
+Run_Req := (Start_PB OR Run_Req) AND NOT Stop_PB AND NOT Lube_Fault;
+Lube_Pump := Run_Req;
+
+// pressure proven without a break for 3 s
+Prelube_Tmr.PRE := 3000;
+Prelube_Tmr.TimerEnable := Run_Req AND Lube_Press_OK;
+TONR(Prelube_Tmr);
+
+Main_Motor := Prelube_Tmr.DN;
+`,
+  // Prelube_Tmr is done on the 13th enabled scan; checkpoints stay at least 3 scans away
+  tests: [
+    { name: 'Normal start and stop', dt: 250, steps: [[2, {}], [1, { Start_PB: true }], [1, { Start_PB: false }], [4, {}], [5, { Lube_Press_OK: true }], [12, {}], [1, { Stop_PB: true }], [3, { Stop_PB: false }]] },
+    { name: 'Trip on lost pressure, reset, restart', dt: 250, steps: [[1, { Start_PB: true }], [1, { Start_PB: false, Lube_Press_OK: true }], [16, {}], [3, { Lube_Press_OK: false }], [3, { Lube_Press_OK: true }], [1, { Start_PB: true }], [1, { Start_PB: false }], [1, { Reset_PB: true }], [1, { Reset_PB: false }], [1, { Start_PB: true }], [1, { Start_PB: false }], [16, {}]] },
+    { name: 'Pressure dip during pre-lube restarts the 3 s', hidden: true, dt: 250, steps: [[1, { Start_PB: true }], [1, { Start_PB: false, Lube_Press_OK: true }], [8, {}], [1, { Lube_Press_OK: false }], [8, { Lube_Press_OK: true }], [8, {}]] },
+    { name: 'Stop beats start; stop during pre-lube', hidden: true, dt: 250, steps: [[1, { Start_PB: true, Stop_PB: true }], [1, { Start_PB: false, Stop_PB: false }], [1, { Start_PB: true }], [1, { Start_PB: false, Lube_Press_OK: true }], [6, {}], [1, { Stop_PB: true }], [1, { Stop_PB: false }], [1, { Start_PB: true }], [8, { Start_PB: false }], [8, {}]] }]
+},
+{
+  id: 'flow-paced-dosing', title: 'Flow-paced chemical dosing pump', diff: 'Hard', topics: ['REAL math', 'Integration', 'Timers', 'Queues'],
+  desc: `<p>A metering pump doses chlorine into a water main in proportion to flow. The pump takes one stroke per pulse on <code>Stroke_Out</code>, and each stroke is meant for <code>Liters_Per_Stroke</code> of water. Strokes come in bursts when the flow is high, so they are queued and sent at the pump's top pulse rate.</p>
+<ul>
+<li><b>Integrate:</b> while <code>Enable</code> is TRUE, add <code>Flow_LPM</code> × <code>Scan_Time_ms</code> ÷ 60000 to <code>Vol_Accum</code> (litres). A flow of 0 or less adds nothing.</li>
+<li><b>Queue:</b> every time <code>Vol_Accum</code> reaches <code>Liters_Per_Stroke</code> (≥), subtract <code>Liters_Per_Stroke</code> from it (keep the remainder, don't zero it) and add 1 to <code>Pending</code>. One scan can earn several strokes. If <code>Liters_Per_Stroke</code> is 0 or less, no strokes are queued and the volume just keeps adding up.</li>
+<li><b>Limit:</b> <code>Pending</code> never goes above <b>10</b>. A stroke that doesn't fit is dropped and latches <code>Overrun</code>.</li>
+<li><b>Pulse:</b> <code>Stroke_Out</code> stays on for <b>500 ms</b> (<code>On_Tmr</code>), then off for at least <b>500 ms</b> (<code>Off_Tmr</code>, with <code>Resting</code> TRUE meanwhile). When the pump output is neither on nor resting and <code>Pending</code> &gt; 0, start a pulse on that scan: take 1 off <code>Pending</code> and add 1 to <code>Stroke_Count</code>. Queue first, then pulse, so a stroke earned this scan can go out this scan.</li>
+<li><code>Enable</code> FALSE clears <code>Vol_Accum</code>, <code>Pending</code>, <code>Stroke_Out</code>, <code>Resting</code> and <code>Overrun</code>. <code>Stroke_Count</code> is a running total and is never cleared.</li>
+</ul>
+<p class="note">Scan time is 250 ms.</p>`,
+  tags: [
+    { name: 'Enable', type: 'BOOL', dir: 'in', d: 'Dosing enabled' },
+    { name: 'Flow_LPM', type: 'REAL', dir: 'in', d: 'Water main flow, L/min' },
+    { name: 'Scan_Time_ms', type: 'DINT', dir: 'in', d: 'Task period' },
+    { name: 'Liters_Per_Stroke', type: 'REAL', dir: 'in', d: 'Water per pump stroke' },
+    { name: 'Stroke_Out', type: 'BOOL', dir: 'out', d: 'Pulse to the metering pump' },
+    { name: 'Vol_Accum', type: 'REAL', dir: 'out', d: 'Litres not yet dosed' },
+    { name: 'Pending', type: 'DINT', dir: 'out', d: 'Strokes waiting, 0..10' },
+    { name: 'Stroke_Count', type: 'DINT', dir: 'out', d: 'Strokes sent, running total' },
+    { name: 'Overrun', type: 'BOOL', dir: 'out', d: 'Latched: a stroke was dropped' },
+    { name: 'Resting', type: 'BOOL', dir: 'int', d: 'Off time after a pulse' },
+    { name: 'On_Tmr', type: 'FBD_TIMER', dir: 'int', d: 'TONR, 500 ms pulse' },
+    { name: 'Off_Tmr', type: 'FBD_TIMER', dir: 'int', d: 'TONR, 500 ms rest' }],
+  starter: `On_Tmr.PRE := 500;\nOn_Tmr.TimerEnable := Stroke_Out;\nTONR(On_Tmr);\n\nOff_Tmr.PRE := 500;\nOff_Tmr.TimerEnable := Resting;\nTONR(Off_Tmr);\n\nIF Enable THEN\n  // integrate, queue, pulse\nEND_IF;\n`,
+  hints: ['Queue with a WHILE Vol_Accum >= Liters_Per_Stroke loop that subtracts each time, guarded by IF Liters_Per_Stroke > 0.0 so it can never loop forever. A single IF only earns one stroke per scan, and zeroing Vol_Accum throws away the part of the next stroke you already measured.', 'Run the pulse as three states with Stroke_Out and Resting: on until On_Tmr.DN, then resting until Off_Tmr.DN, then idle. Check for a new pulse after the state updates, when both are FALSE.'],
+  solution: `On_Tmr.PRE := 500;
+On_Tmr.TimerEnable := Stroke_Out;
+TONR(On_Tmr);
+
+Off_Tmr.PRE := 500;
+Off_Tmr.TimerEnable := Resting;
+TONR(Off_Tmr);
+
+IF NOT Enable THEN
+  Vol_Accum := 0.0;
+  Pending := 0;
+  Stroke_Out := 0;
+  Resting := 0;
+  Overrun := 0;
+ELSE
+  // integrate the flow, litres
+  IF Flow_LPM > 0.0 THEN
+    Vol_Accum := Vol_Accum + Flow_LPM * Scan_Time_ms / 60000.0;
+  END_IF;
+
+  // queue every whole stroke, keep the remainder
+  IF Liters_Per_Stroke > 0.0 THEN
+    WHILE Vol_Accum >= Liters_Per_Stroke DO
+      Vol_Accum := Vol_Accum - Liters_Per_Stroke;
+      IF Pending < 10 THEN
+        Pending := Pending + 1;
+      ELSE
+        Overrun := 1;          // queue full: this stroke is lost
+      END_IF;
+    END_WHILE;
+  END_IF;
+
+  // pulse: on 500 ms, then rest 500 ms
+  IF Stroke_Out THEN
+    IF On_Tmr.DN THEN
+      Stroke_Out := 0;
+      Resting := 1;
+    END_IF;
+  ELSIF Resting THEN
+    IF Off_Tmr.DN THEN
+      Resting := 0;
+    END_IF;
+  END_IF;
+
+  IF NOT Stroke_Out AND NOT Resting AND Pending > 0 THEN
+    Stroke_Out := 1;
+    Pending := Pending - 1;
+    Stroke_Count := Stroke_Count + 1;
+  END_IF;
+END_IF;
+`,
+  // one pulse cycle takes 6 scans; strokes in the steady tests are 8+ scans apart, so counts don't depend on pulse timing
+  tests: [
+    { name: 'Steady flow, one stroke per litre', dt: 250, steps: [[2, { Scan_Time_ms: 250, Liters_Per_Stroke: 1.0 }], [5, { Enable: true, Flow_LPM: 30.0 }], [16, {}], [8, {}], [10, { Flow_LPM: 0.0 }], [1, { Enable: false }]] },
+    { name: 'Remainder carries over', hidden: true, dt: 250, steps: [[10, { Enable: true, Scan_Time_ms: 250, Liters_Per_Stroke: 1.0, Flow_LPM: 45.0 }], [10, { Flow_LPM: 0.0 }], [6, { Flow_LPM: 30.0 }], [10, { Flow_LPM: -5.0 }]] },
+    { name: 'Flow spike fills the queue', hidden: true, dt: 250, steps: [[1, { Enable: true, Scan_Time_ms: 250, Liters_Per_Stroke: 0.5, Flow_LPM: 1200.0 }], [1, {}], [80, { Flow_LPM: 0.0 }], [1, { Enable: false }], [2, { Enable: true, Flow_LPM: 60.0, Liters_Per_Stroke: 0.0 }]] }]
 }
 
 ];
