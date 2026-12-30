@@ -3274,7 +3274,124 @@ END_IF;
     { name: 'Steady flow, one stroke per litre', dt: 250, steps: [[2, { Scan_Time_ms: 250, Liters_Per_Stroke: 1.0 }], [5, { Enable: true, Flow_LPM: 30.0 }], [16, {}], [8, {}], [10, { Flow_LPM: 0.0 }], [1, { Enable: false }]] },
     { name: 'Remainder carries over', hidden: true, dt: 250, steps: [[10, { Enable: true, Scan_Time_ms: 250, Liters_Per_Stroke: 1.0, Flow_LPM: 45.0 }], [10, { Flow_LPM: 0.0 }], [6, { Flow_LPM: 30.0 }], [10, { Flow_LPM: -5.0 }]] },
     { name: 'Flow spike fills the queue', hidden: true, dt: 250, steps: [[1, { Enable: true, Scan_Time_ms: 250, Liters_Per_Stroke: 0.5, Flow_LPM: 1200.0 }], [1, {}], [80, { Flow_LPM: 0.0 }], [1, { Enable: false }], [2, { Enable: true, Flow_LPM: 60.0, Liters_Per_Stroke: 0.0 }]] }]
+},
+{
+  id: 'redundant-tx-high-select', title: 'Redundant pressure transmitters: high select with deviation alarm', diff: 'Easy', topics: ['Analog', 'Signal selection', 'Alarms'],
+  desc: `<p>A furnace quench tank's gas header has two pressure transmitters, A and B, on the same tap. The overpressure interlock uses the <b>higher</b> reading so a transmitter that fails low can never hide a real overpressure. Each transmitter also has a quality bit from its analog input card. Write the selection logic.</p>
+<ul>
+<li>Both good (<code>A_Bad</code> and <code>B_Bad</code> FALSE): <code>PV</code> is the higher of <code>PT_A</code> and <code>PT_B</code>. <code>Source</code> is 1 when A is used, 2 when B is used. On a tie use A.</li>
+<li>Only one good: <code>PV</code> is the good transmitter and <code>Source</code> says which (1 or 2). A bad transmitter is never used, whatever it reads.</li>
+<li>Both bad: <code>PV</code> <b>holds its last value</b> (0.0 at power-up), <code>Source</code> is 0 and <code>Both_Bad</code> is TRUE. <code>Both_Bad</code> is FALSE otherwise.</li>
+<li><code>Deviation_Alm</code> is TRUE when both are good and they differ by <b>more than 5.0</b> psi, in either direction. A difference of exactly 5.0 is not an alarm. It is FALSE whenever either transmitter is bad.</li>
+</ul>`,
+  tags: [
+    { name: 'PT_A', type: 'REAL', dir: 'in', d: 'Transmitter A, psi' },
+    { name: 'PT_B', type: 'REAL', dir: 'in', d: 'Transmitter B, psi' },
+    { name: 'A_Bad', type: 'BOOL', dir: 'in', d: 'A out of range / channel fault' },
+    { name: 'B_Bad', type: 'BOOL', dir: 'in', d: 'B out of range / channel fault' },
+    { name: 'PV', type: 'REAL', dir: 'out', d: 'Selected pressure, psi' },
+    { name: 'Source', type: 'DINT', dir: 'out', d: '0 none, 1 A, 2 B' },
+    { name: 'Deviation_Alm', type: 'BOOL', dir: 'out', d: 'A and B disagree by more than 5 psi' },
+    { name: 'Both_Bad', type: 'BOOL', dir: 'out', d: 'No good transmitter' }],
+  starter: `IF NOT A_Bad AND NOT B_Bad THEN\n  // both good: pick the higher one\nEND_IF;\n`,
+  hints: ['One IF / ELSIF / ELSIF / ELSE on the quality bits: both good, only A good, only B good, both bad. Leave PV out of the both-bad branch so it keeps its last value.', 'ABS(PT_A - PT_B) gives the difference in either direction. Put the quality bits in the same expression so a bad transmitter cannot raise the alarm.'],
+  solution: `IF NOT A_Bad AND NOT B_Bad THEN
+  // both good: high select, A wins a tie
+  IF PT_A >= PT_B THEN
+    PV := PT_A;
+    Source := 1;
+  ELSE
+    PV := PT_B;
+    Source := 2;
+  END_IF;
+ELSIF NOT A_Bad THEN
+  PV := PT_A;
+  Source := 1;
+ELSIF NOT B_Bad THEN
+  PV := PT_B;
+  Source := 2;
+ELSE
+  Source := 0;          // nothing good: PV holds its last value
+END_IF;
+
+Both_Bad := A_Bad AND B_Bad;
+Deviation_Alm := NOT A_Bad AND NOT B_Bad AND ABS(PT_A - PT_B) > 5.0;
+`,
+  tests: [
+    { name: 'High select, deviation, one bad, both bad', steps: [[2, { PT_A: 100.0, PT_B: 98.0 }], [2, { PT_B: 103.0 }], [2, { PT_B: 106.0 }], [2, { B_Bad: true }], [2, { A_Bad: true }]] },
+    { name: 'Tie, exact 5.0, a bad transmitter reading high', hidden: true, steps: [[2, { PT_A: 50.0, PT_B: 50.0 }], [2, { PT_A: 55.0 }], [2, { PT_A: 44.75 }], [2, { A_Bad: true, PT_A: 250.0 }], [2, { B_Bad: true }], [2, { A_Bad: false }]] },
+    { name: 'Both bad holds the last good value', hidden: true, steps: [[2, { A_Bad: true, B_Bad: true, PT_A: 10.0, PT_B: 20.0 }], [2, { B_Bad: false }], [2, { B_Bad: true, PT_B: 80.0 }], [2, { PT_A: 5.0 }], [2, { A_Bad: false }]] }]
+},
+{
+  id: 'rbe-scada-scheduler', title: 'Report-by-exception to SCADA (deadband, heartbeat, 3 per scan)', diff: 'Hard', topics: ['Comms', 'Arrays', 'Bit manipulation'],
+  desc: `<p>A pump skid PLC sends 8 analog values to SCADA over a slow radio link. Sending all 8 every scan would swamp the link, so it uses <b>report by exception</b>: a channel is sent only when it has changed enough since it was <i>last sent</i>, or when it has not been sent for a long time (a heartbeat, so SCADA knows the value is still live). The radio can take at most <b>3 values per scan</b>. Write the scheduler.</p>
+<p>Every scan, in this order:</p>
+<ol>
+<li>Add <code>Scan_Time_ms</code> to every <code>Age_ms[i]</code> (time since channel <code>i</code> was last sent).</li>
+<li>Clear <code>Tx_Mask</code> and <code>Tx_Count</code>.</li>
+<li>Look at the 8 channels in <b>round-robin</b> order, starting at <code>Next_Ch</code> and wrapping 7 → 0. A channel is <b>due</b> when <code>ABS(Value[i] - Last_Sent[i])</code> is <b>greater than</b> <code>Deadband</code>, or when <code>Max_Age_ms</code> is above 0 and <code>Age_ms[i]</code> is at least <code>Max_Age_ms</code>. (<code>Max_Age_ms</code> of 0 or less turns the heartbeat off.)</li>
+<li>Send each due channel, until 3 have been sent this scan: copy <code>Value[i]</code> into <code>Last_Sent[i]</code>, set <code>Age_ms[i]</code> to 0, set bit <code>i</code> of <code>Tx_Mask</code>, and add 1 to <code>Tx_Count</code> and <code>Total_Sent</code>. A due channel that does not fit waits for a later scan; its <code>Last_Sent</code> is not touched.</li>
+<li>If anything was sent, <code>Next_Ch</code> becomes the channel <b>after the last one sent</b> (7 → 0), so a busy channel can never starve the others. If nothing was sent it does not change.</li>
+</ol>
+<p class="note">At power-up every value, <code>Last_Sent</code> and <code>Next_Ch</code> are 0. Scan time is 100 ms.</p>`,
+  tags: [
+    { name: 'Value', type: 'REAL', dim: 8, dir: 'in', d: 'ARRAY[0..7] OF REAL, live values' },
+    { name: 'Deadband', type: 'REAL', dir: 'in', d: 'Change needed to send' },
+    { name: 'Max_Age_ms', type: 'DINT', dir: 'in', d: 'Heartbeat period, 0 = off' },
+    { name: 'Scan_Time_ms', type: 'DINT', dir: 'in', d: 'Task period' },
+    { name: 'Last_Sent', type: 'REAL', dim: 8, dir: 'out', d: 'ARRAY[0..7] OF REAL, what SCADA has' },
+    { name: 'Tx_Mask', type: 'DINT', dir: 'out', d: 'Bit i = channel i sent this scan' },
+    { name: 'Tx_Count', type: 'DINT', dir: 'out', d: 'Channels sent this scan, 0..3' },
+    { name: 'Total_Sent', type: 'DINT', dir: 'out', d: 'Running total of values sent' },
+    { name: 'Next_Ch', type: 'DINT', dir: 'out', d: 'Where the next scan starts looking' },
+    { name: 'Age_ms', type: 'DINT', dim: 8, dir: 'int', d: 'ARRAY[0..7] OF DINT, ms since sent' },
+    { name: 'k', type: 'DINT', dir: 'int', d: 'Loop count' },
+    { name: 'Ch', type: 'DINT', dir: 'int', d: 'Channel being checked' },
+    { name: 'Last_Ch', type: 'DINT', dir: 'int', d: 'Last channel sent this scan' },
+    { name: 'Due', type: 'BOOL', dir: 'int', d: 'Channel needs sending' }],
+  starter: `FOR k := 0 TO 7 DO\n  Age_ms[k] := Age_ms[k] + Scan_Time_ms;\nEND_FOR;\n\nTx_Mask := 0;\nTx_Count := 0;\n\nFOR k := 0 TO 7 DO\n  Ch := (Next_Ch + k) MOD 8;\n  // is Ch due? does it fit?\nEND_FOR;\n`,
+  hints: ['Compare against Last_Sent, not against last scan\'s Value. A level that creeps up 0.25 per scan never moves 1.0 in one scan, but it does move 1.0 from what SCADA was last told.', 'Loop k from 0 to 7 and use Ch := (Next_Ch + k) MOD 8. Remember the last channel you sent in a tag, and after the loop set Next_Ch := (Last_Ch + 1) MOD 8 only if Tx_Count > 0. Set the mask bit with Tx_Mask.[Ch] := 1.'],
+  solution: `// 1. age every channel
+FOR k := 0 TO 7 DO
+  Age_ms[k] := Age_ms[k] + Scan_Time_ms;
+END_FOR;
+
+// 2. new scan, nothing sent yet
+Tx_Mask := 0;
+Tx_Count := 0;
+
+// 3-4. round-robin from Next_Ch, at most 3 per scan
+FOR k := 0 TO 7 DO
+  Ch := (Next_Ch + k) MOD 8;
+  IF Tx_Count < 3 THEN
+    Due := ABS(Value[Ch] - Last_Sent[Ch]) > Deadband;
+    IF Max_Age_ms > 0 AND Age_ms[Ch] >= Max_Age_ms THEN
+      Due := 1;
+    END_IF;
+    IF Due THEN
+      Last_Sent[Ch] := Value[Ch];
+      Age_ms[Ch] := 0;
+      Tx_Mask.[Ch] := 1;
+      Tx_Count := Tx_Count + 1;
+      Total_Sent := Total_Sent + 1;
+      Last_Ch := Ch;
+    END_IF;
+  END_IF;
+END_FOR;
+
+// 5. next scan starts after the last channel sent
+IF Tx_Count > 0 THEN
+  Next_Ch := (Last_Ch + 1) MOD 8;
+END_IF;
+`,
+  // heartbeat checkpoints are 5+ scans from every heartbeat, so a solution that ages after the check (one scan late) still passes
+  tests: [
+    { name: 'Deadband and round-robin start', dt: 100, steps: [[2, { Scan_Time_ms: 100, Deadband: 1.0, Max_Age_ms: 0 }], [1, { Value: [5.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0] }], [1, { Value: [5.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0] }], [1, { Value: [6.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0] }], [1, { Value: [6.25, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0] }], [1, { Value: [6.25, -3.0, 0.0, 0.0, 0.0, 0.0, 0.0, 2.0] }], [3, {}]] },
+    { name: 'Heartbeat, and a change restarts the age', dt: 100, steps: [[1, { Scan_Time_ms: 100, Deadband: 1.0, Max_Age_ms: 2000 }], [9, {}], [5, { Value: [5.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0] }], [12, {}], [9, {}], [10, {}]] },
+    { name: 'Slow drift is reported against the last value sent', hidden: true, dt: 100, steps: [[1, { Scan_Time_ms: 100, Deadband: 1.0, Max_Age_ms: 0, Value: [0.0, 0.0, 0.25, 0.0, 0.0, 0.0, 0.0, 0.0] }], [1, { Value: [0.0, 0.0, 0.5, 0.0, 0.0, 0.0, 0.0, 0.0] }], [1, { Value: [0.0, 0.0, 0.75, 0.0, 0.0, 0.0, 0.0, 0.0] }], [1, { Value: [0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0] }], [1, { Value: [0.0, 0.0, 1.25, 0.0, 0.0, 0.0, 0.0, 0.0] }], [1, { Value: [0.0, 0.0, 1.75, 0.0, 0.0, 0.0, 0.0, 0.0] }], [1, { Value: [0.0, 0.0, 2.25, 0.0, -2.0, 0.0, 0.0, 0.0] }], [1, { Value: [0.0, 0.0, 2.5, 0.0, -2.0, 0.0, 0.0, 0.0] }], [2, {}]] },
+    { name: 'Busy link: 3 per scan, nobody starves', hidden: true, dt: 100, steps: [[1, { Scan_Time_ms: 100, Deadband: 1.0, Max_Age_ms: 0, Value: [10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0] }], [1, { Value: [20.0, 20.0, 20.0, 20.0, 20.0, 20.0, 20.0, 20.0] }], [1, { Value: [10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0] }], [1, { Value: [20.0, 20.0, 20.0, 20.0, 20.0, 20.0, 20.0, 20.0] }], [1, { Value: [10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0] }], [1, {}], [1, {}], [1, {}], [2, {}]] }]
 }
+
 
 ];
 
