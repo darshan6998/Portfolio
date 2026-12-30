@@ -289,6 +289,11 @@ const LADDER = {
 'prelube-permissive': {
   sol: `XIC(Reset_PB) OTU(Lube_Fault);\nXIC(Main_Motor) XIO(Lube_Press_OK) OTL(Lube_Fault);\nBST XIC(Start_PB) NXB XIC(Run_Req) BND XIO(Stop_PB) XIO(Lube_Fault) OTE(Run_Req);\nXIC(Run_Req) OTE(Lube_Pump);\nXIC(Run_Req) XIC(Lube_Press_OK) TON(Prelube_Tmr,3000,0);\nXIC(Prelube_Tmr.DN) OTE(Main_Motor);`,
   how: ['Rungs 0 and 1 are the fault latch: OTU on reset first, then OTL when the main motor is on and the pressure switch is open. Main_Motor here is still last scan\'s value because its own rung is at the bottom, so a dip during pre-lube cannot trip.', 'Rung 2 is the classic seal-in: Start in parallel with Run_Req, then XIO Stop and XIO Lube_Fault in series, so stop and a trip both win and a held fault blocks Start.', 'Rung 4 is a TON with both Run_Req and Lube_Press_OK in front of it. A TON resets the scan its rung goes false, so any dip starts the 3 s over. Rung 5 runs the main motor from the DN bit.']
+},
+'redundant-tx-high-select': {
+  sol: `XIO(A_Bad) XIO(B_Bad) GEQ(PT_A,PT_B) BST MOV(PT_A,PV) NXB MOV(1,Source) BND;\nXIO(A_Bad) XIO(B_Bad) LES(PT_A,PT_B) BST MOV(PT_B,PV) NXB MOV(2,Source) BND;\nXIO(A_Bad) XIC(B_Bad) BST MOV(PT_A,PV) NXB MOV(1,Source) BND;\nXIC(A_Bad) XIO(B_Bad) BST MOV(PT_B,PV) NXB MOV(2,Source) BND;\nXIC(A_Bad) XIC(B_Bad) BST MOV(0,Source) NXB OTE(Both_Bad) BND;\nSUB(PT_A,PT_B,Diff);\nABS(Diff,Diff);\nXIO(A_Bad) XIO(B_Bad) GRT(Diff,5.0) OTE(Deviation_Alm);`,
+  how: ['Rungs 0–4 cover the four combinations of the quality bits, one rung each, so exactly one of them is true on any scan. Rungs 0 and 1 split the both-good case with GEQ / LES, and GEQ gives the tie to A.', 'Rung 4 has no MOV into PV: when both are bad nothing writes PV, so it keeps the last good value. Both_Bad is an OTE on the same rung, so it drops as soon as either transmitter comes back.', 'Rungs 5 and 6 build the absolute difference in a REAL work tag. Rung 7 puts XIO of both quality bits in series with GRT 5.0, so a bad transmitter cannot raise the deviation alarm and exactly 5.0 does not.'],
+  tags: [{ name: 'Diff', type: 'REAL', dir: 'int', d: 'Absolute A − B difference (ladder)' }]
 }
 };
 
