@@ -3390,9 +3390,159 @@ END_IF;
     { name: 'Heartbeat, and a change restarts the age', dt: 100, steps: [[1, { Scan_Time_ms: 100, Deadband: 1.0, Max_Age_ms: 2000 }], [9, {}], [5, { Value: [5.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0] }], [12, {}], [9, {}], [10, {}]] },
     { name: 'Slow drift is reported against the last value sent', hidden: true, dt: 100, steps: [[1, { Scan_Time_ms: 100, Deadband: 1.0, Max_Age_ms: 0, Value: [0.0, 0.0, 0.25, 0.0, 0.0, 0.0, 0.0, 0.0] }], [1, { Value: [0.0, 0.0, 0.5, 0.0, 0.0, 0.0, 0.0, 0.0] }], [1, { Value: [0.0, 0.0, 0.75, 0.0, 0.0, 0.0, 0.0, 0.0] }], [1, { Value: [0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0] }], [1, { Value: [0.0, 0.0, 1.25, 0.0, 0.0, 0.0, 0.0, 0.0] }], [1, { Value: [0.0, 0.0, 1.75, 0.0, 0.0, 0.0, 0.0, 0.0] }], [1, { Value: [0.0, 0.0, 2.25, 0.0, -2.0, 0.0, 0.0, 0.0] }], [1, { Value: [0.0, 0.0, 2.5, 0.0, -2.0, 0.0, 0.0, 0.0] }], [2, {}]] },
     { name: 'Busy link: 3 per scan, nobody starves', hidden: true, dt: 100, steps: [[1, { Scan_Time_ms: 100, Deadband: 1.0, Max_Age_ms: 0, Value: [10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0] }], [1, { Value: [20.0, 20.0, 20.0, 20.0, 20.0, 20.0, 20.0, 20.0] }], [1, { Value: [10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0] }], [1, { Value: [20.0, 20.0, 20.0, 20.0, 20.0, 20.0, 20.0, 20.0] }], [1, { Value: [10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0] }], [1, {}], [1, {}], [1, {}], [2, {}]] }]
+},
+{
+  id: 'stack-light-horn', title: 'Line stack light and horn with silence (new faults re-sound)', diff: 'Easy', topics: ['Alarms', 'Bit manipulation', 'Edge detection'],
+  desc: `<p>A packaging line has a three-colour stack light and a horn. Each line fault is one bit of the DINT <code>Fault_Word</code> (bit 0 = guard door, bit 1 = low air, bit 2 = drive fault, and so on). Write the logic for the light and the horn.</p>
+<ul>
+<li><code>Red_Light</code> is on while <b>any</b> fault bit is on.</li>
+<li><code>Amber_Light</code> is on while <code>Warn_Active</code> is on <b>and no fault is active</b> (red takes over).</li>
+<li><code>Green_Light</code> is on while <code>Line_Running</code> is on and no fault is active.</li>
+<li><code>Horn</code> turns on whenever a fault bit comes on that <b>was not on last scan</b>, even if other faults are already active. It stays on until <code>Silence_PB</code> is pressed or until every fault has cleared.</li>
+<li>A fault <b>clearing</b> must never sound the horn. A fault that clears and later comes back is new again.</li>
+</ul>
+<p class="note">Keep last scan's fault word in <code>Prev_Faults</code>. At power-up everything is 0.</p>`,
+  tags: [
+    { name: 'Fault_Word', type: 'DINT', dir: 'in', d: 'One bit per fault' },
+    { name: 'Warn_Active', type: 'BOOL', dir: 'in', d: 'Any warning (low supply, etc.)' },
+    { name: 'Line_Running', type: 'BOOL', dir: 'in', d: 'Line in auto and running' },
+    { name: 'Silence_PB', type: 'BOOL', dir: 'in', d: 'Horn silence button' },
+    { name: 'Red_Light', type: 'BOOL', dir: 'out', d: 'Fault' },
+    { name: 'Amber_Light', type: 'BOOL', dir: 'out', d: 'Warning' },
+    { name: 'Green_Light', type: 'BOOL', dir: 'out', d: 'Running OK' },
+    { name: 'Horn', type: 'BOOL', dir: 'out', d: 'Audible alarm' },
+    { name: 'Prev_Faults', type: 'DINT', dir: 'int', d: 'Fault_Word last scan' },
+    { name: 'New_Faults', type: 'DINT', dir: 'int', d: 'Bits that just came on' }],
+  starter: `// bits that are on now but were off last scan\nNew_Faults := 0; // fix me\n\nPrev_Faults := Fault_Word;\n`,
+  hints: ['A fault is new when its bit is 1 now and was 0 last scan: Fault_Word AND NOT Prev_Faults keeps exactly those bits. NOT on a DINT flips all 32 bits.', 'Treating "Fault_Word &lt;&gt; 0 went TRUE" as the trigger misses a second fault while the first is still on. Treating "Fault_Word changed" sounds the horn when a fault clears.'],
+  solution: `// bits that are on now but were off last scan
+New_Faults := Fault_Word AND NOT Prev_Faults;
+Prev_Faults := Fault_Word;
+
+// horn: silence or all-clear turns it off, a new fault turns it on
+IF Silence_PB OR Fault_Word = 0 THEN
+  Horn := 0;
+END_IF;
+IF New_Faults <> 0 THEN
+  Horn := 1;
+END_IF;
+
+// stack light
+Red_Light := Fault_Word <> 0;
+Amber_Light := Warn_Active AND (Fault_Word = 0);
+Green_Light := Line_Running AND (Fault_Word = 0);
+`,
+  tests: [
+    { name: 'Fault, silence, clear, warning', dt: 100, steps: [[2, { Line_Running: true }], [2, { Fault_Word: 4 }], [2, { Silence_PB: true }], [2, { Silence_PB: false }], [2, { Fault_Word: 0 }], [2, { Warn_Active: true }], [2, { Fault_Word: 2 }], [2, { Fault_Word: 0 }], [2, { Warn_Active: false }]] },
+    { name: 'A second fault re-sounds the horn', hidden: true, dt: 100, steps: [[2, { Line_Running: true, Fault_Word: 1 }], [2, { Silence_PB: true }], [2, { Silence_PB: false }], [2, { Fault_Word: 3 }], [2, { Silence_PB: true }], [2, { Silence_PB: false, Fault_Word: 7 }], [2, { Silence_PB: true }], [2, { Silence_PB: false, Fault_Word: -2147483641 }]] },
+    { name: 'A fault clearing stays quiet, a returning fault is new', hidden: true, dt: 100, steps: [[2, { Fault_Word: 3, Warn_Active: true }], [2, { Silence_PB: true }], [2, { Silence_PB: false }], [2, { Fault_Word: 1 }], [2, { Fault_Word: 3 }], [2, { Silence_PB: true }], [2, { Silence_PB: false, Fault_Word: 2 }], [2, { Fault_Word: 0 }], [2, { Fault_Word: 2 }]] }]
+},
+{
+  id: 'vacuum-pumpdown', title: 'Vacuum furnace pump-down with crossover', diff: 'Hard', topics: ['CASE', 'Sequencing', 'Timers', 'Interlocks'],
+  desc: `<p>A vacuum heat-treat furnace is pumped down in stages: a mechanical roughing pump takes it from atmosphere, a Roots blower joins in lower down, and a high-vacuum pump finishes the job. The high-vacuum pump must <b>never</b> see a high pressure, and the roughing line and the high-vacuum line must <b>never</b> be open together. Write the sequence as a <code>CASE</code> on <code>Step</code>. Pressure comes in as <code>Pressure_um</code> (microns; atmosphere is 760000.0).</p>
+<div class="scroll"><table class="tt"><tr><th>Step</th><th>Name</th><th>Outputs on</th><th>Leaves when</th></tr>
+<tr><td>0</td><td>Idle</td><td>none</td><td>a <b>press</b> of <code>Start_PB</code> (rising edge) without <code>Stop_PB</code> → 10. A held Start must not restart the furnace.</td></tr>
+<tr><td>10</td><td>Roughing</td><td>Rough_Pump, Rough_Valve</td><td><code>Pressure_um</code> ≤ 20000.0 → 20. Otherwise after <b>20 s</b> in this step → 90 with <code>Fault_Code</code> = 1.</td></tr>
+<tr><td>20</td><td>Blower</td><td>Rough_Pump, Rough_Valve, Blower</td><td><code>Pressure_um</code> ≤ 100.0 → 30. Otherwise after <b>30 s</b> in this step → 90 with <code>Fault_Code</code> = 2.</td></tr>
+<tr><td>30</td><td>Crossover</td><td>Rough_Pump, Blower (both valves closed)</td><td>after <b>1 s</b> → 40, so the roughing valve is proven shut before the high-vacuum valve opens.</td></tr>
+<tr><td>40</td><td>High vacuum</td><td>Rough_Pump, Blower, HiVac_Valve</td><td><code>Pressure_um</code> &gt; 150.0 (a leak, or the crossover was lost) → 90 with <code>Fault_Code</code> = 3.</td></tr>
+<tr><td>90</td><td>Fault</td><td><code>Fault</code> only, pumps and valves off</td><td><code>Reset_PB</code> → 0 and <code>Fault_Code</code> back to 0.</td></tr></table></div>
+<ul>
+<li><b>Each step's time starts from zero</b> when the step is entered: a slow roughing step must not eat into the blower's 30 s.</li>
+<li><code>Stop_PB</code> sends any step back to 0, <b>except 90</b>. Only a reset clears a fault, and <code>Fault_Code</code> holds until then.</li>
+<li><code>Vac_Ready</code> is on in step 40 once <code>Pressure_um</code> has been ≤ 1.0 for <b>2 s without a break</b>. Any reading above 1.0 starts the 2 s again.</li>
+</ul>
+<p class="note">Scan time is 100 ms.</p>`,
+  tags: [
+    { name: 'Start_PB', type: 'BOOL', dir: 'in', d: '' },
+    { name: 'Stop_PB', type: 'BOOL', dir: 'in', d: 'TRUE = stop' },
+    { name: 'Reset_PB', type: 'BOOL', dir: 'in', d: 'Fault reset' },
+    { name: 'Pressure_um', type: 'REAL', dir: 'in', d: 'Chamber pressure, microns' },
+    { name: 'Step', type: 'DINT', dir: 'out', d: '0, 10, 20, 30, 40, 90' },
+    { name: 'Rough_Pump', type: 'BOOL', dir: 'out', d: 'Mechanical pump' },
+    { name: 'Blower', type: 'BOOL', dir: 'out', d: 'Roots blower' },
+    { name: 'Rough_Valve', type: 'BOOL', dir: 'out', d: 'Roughing line valve' },
+    { name: 'HiVac_Valve', type: 'BOOL', dir: 'out', d: 'High-vacuum valve' },
+    { name: 'Vac_Ready', type: 'BOOL', dir: 'out', d: 'OK to heat' },
+    { name: 'Fault', type: 'BOOL', dir: 'out', d: 'Pump-down fault' },
+    { name: 'Fault_Code', type: 'DINT', dir: 'out', d: '1 rough, 2 blower, 3 crossover lost' },
+    { name: 'Step_Tmr', type: 'FBD_TIMER', dir: 'int', d: 'TONR, time in step' },
+    { name: 'Ready_Tmr', type: 'FBD_TIMER', dir: 'int', d: 'TONR, 2 s at vacuum' },
+    { name: 'Last_Step', type: 'DINT', dir: 'int', d: 'Step on the previous scan' },
+    { name: 'Start_Prev', type: 'BOOL', dir: 'int', d: 'Start_PB last scan' },
+    { name: 'Start_Edge', type: 'BOOL', dir: 'int', d: 'Start pressed this scan' }],
+  starter: `Start_Edge := Start_PB AND NOT Start_Prev;\nStart_Prev := Start_PB;\n\nCASE Step OF\n  0: IF Start_Edge AND NOT Stop_PB THEN\n       Step := 10;\n     END_IF;\n  // 10, 20, 30, 40, 90 ...\nEND_CASE;\n`,
+  hints: ['One step timer can serve steps 10, 20 and 30 if it resets on every step change. Enable it only while Step = Last_Step (and save Last_Step := Step after the TONR call): the scan after a change the enable is FALSE, which clears ACC. Set Step_Tmr.PRE from the step before calling TONR.', 'Drive the outputs from Step after the CASE, never inside it, so a step change can\'t leave a valve on. Ready_Tmr is a separate TONR enabled by Step = 40 AND Pressure_um &lt;= 1.0; a TONR clears the moment its enable drops.'],
+  solution: `// start on a press, not a held button
+Start_Edge := Start_PB AND NOT Start_Prev;
+Start_Prev := Start_PB;
+
+// one step timer, restarted on every step change
+IF Step = 10 THEN
+  Step_Tmr.PRE := 20000;
+ELSIF Step = 20 THEN
+  Step_Tmr.PRE := 30000;
+ELSE
+  Step_Tmr.PRE := 1000;
+END_IF;
+Step_Tmr.TimerEnable := (Step = Last_Step) AND (Step >= 10) AND (Step <= 30);
+TONR(Step_Tmr);
+Last_Step := Step;
+
+CASE Step OF
+  0:  IF Start_Edge AND NOT Stop_PB THEN
+        Step := 10;
+      END_IF;
+  10: IF Pressure_um <= 20000.0 THEN
+        Step := 20;
+      ELSIF Step_Tmr.DN THEN
+        Step := 90;
+        Fault_Code := 1;
+      END_IF;
+  20: IF Pressure_um <= 100.0 THEN
+        Step := 30;
+      ELSIF Step_Tmr.DN THEN
+        Step := 90;
+        Fault_Code := 2;
+      END_IF;
+  30: IF Step_Tmr.DN THEN
+        Step := 40;
+      END_IF;
+  40: IF Pressure_um > 150.0 THEN
+        Step := 90;
+        Fault_Code := 3;
+      END_IF;
+  90: IF Reset_PB THEN
+        Step := 0;
+        Fault_Code := 0;
+      END_IF;
+END_CASE;
+
+// stop from anywhere except a fault
+IF Stop_PB AND Step <> 90 THEN
+  Step := 0;
+END_IF;
+
+// 2 s at or below 1 micron without a break
+Ready_Tmr.PRE := 2000;
+Ready_Tmr.TimerEnable := (Step = 40) AND (Pressure_um <= 1.0);
+TONR(Ready_Tmr);
+
+// outputs from the step
+Rough_Pump := (Step >= 10) AND (Step <= 40);
+Rough_Valve := (Step = 10) OR (Step = 20);
+Blower := (Step >= 20) AND (Step <= 40);
+HiVac_Valve := Step = 40;
+Vac_Ready := Ready_Tmr.DN;
+Fault := Step = 90;
+`,
+  tests: [
+    { name: 'Pump down to ready, then stop', dt: 100, steps: [[2, { Pressure_um: 760000.0 }], [1, { Start_PB: true }], [5, { Start_PB: false }], [10, { Pressure_um: 15000.0 }], [5, { Pressure_um: 80.0 }], [15, {}], [10, { Pressure_um: 0.5 }], [15, {}], [5, { Stop_PB: true }], [5, { Stop_PB: false }]] },
+    { name: 'Roughing too slow faults, Stop can\'t clear it', dt: 100, steps: [[2, { Pressure_um: 760000.0 }], [1, { Start_PB: true }], [1, { Start_PB: false }], [150, {}], [100, {}], [5, { Stop_PB: true }], [5, { Stop_PB: false }], [3, { Reset_PB: true }], [3, { Reset_PB: false }]] },
+    { name: 'Each step gets its own time', hidden: true, dt: 100, steps: [[2, { Pressure_um: 760000.0 }], [1, { Start_PB: true }], [149, { Start_PB: false }], [1, { Pressure_um: 15000.0 }], [200, {}], [150, {}]] },
+    { name: 'Crossover gap, leak trip, held Start', hidden: true, dt: 100, steps: [[2, { Pressure_um: 760000.0 }], [1, { Start_PB: true }], [5, { Start_PB: false, Pressure_um: 15000.0 }], [5, { Pressure_um: 80.0 }], [15, {}], [5, { Pressure_um: 200.0 }], [3, { Start_PB: true }], [3, { Reset_PB: true }], [3, { Reset_PB: false }], [3, { Start_PB: false, Pressure_um: 760000.0 }], [5, { Start_PB: true }]] },
+    { name: 'Ready needs 2 s without a break', hidden: true, dt: 100, steps: [[2, { Pressure_um: 760000.0 }], [1, { Start_PB: true }], [6, { Start_PB: false, Pressure_um: 50.0 }], [20, {}], [15, { Pressure_um: 0.5 }], [1, { Pressure_um: 2.0 }], [15, { Pressure_um: 0.5 }], [10, {}], [5, { Pressure_um: 3.0 }]] }]
 }
-
-
 ];
 
 PROBLEMS.push(...NEW);
