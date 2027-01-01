@@ -5250,7 +5250,156 @@ Fault := Step = 90;
     { name: 'Each step gets its own time', hidden: true, dt: 100, steps: [[2, { Pressure_um: 760000.0 }], [1, { Start_PB: true }], [149, { Start_PB: false }], [1, { Pressure_um: 15000.0 }], [200, {}], [150, {}]] },
     { name: 'Crossover gap, leak trip, held Start', hidden: true, dt: 100, steps: [[2, { Pressure_um: 760000.0 }], [1, { Start_PB: true }], [5, { Start_PB: false, Pressure_um: 15000.0 }], [5, { Pressure_um: 80.0 }], [15, {}], [5, { Pressure_um: 200.0 }], [3, { Start_PB: true }], [3, { Reset_PB: true }], [3, { Reset_PB: false }], [3, { Start_PB: false, Pressure_um: 760000.0 }], [5, { Start_PB: true }]] },
     { name: 'Ready needs 2 s without a break', hidden: true, dt: 100, steps: [[2, { Pressure_um: 760000.0 }], [1, { Start_PB: true }], [6, { Start_PB: false, Pressure_um: 50.0 }], [20, {}], [15, { Pressure_um: 0.5 }], [1, { Pressure_um: 2.0 }], [15, { Pressure_um: 0.5 }], [10, {}], [5, { Pressure_um: 3.0 }]] }]
+},
+{
+  id: 'carton-gap-length', title: 'Carton gap and length check on a photo-eye', diff: 'Medium', topics: ['Timers', 'Edge detection', 'Conveyors', 'Alarms'],
+  desc: `<p>Cartons pass a photo-eye on a feed conveyor ahead of a case sealer. The sealer needs the cartons <b>spaced out</b> and <b>not too long</b>. <code>Box_PE</code> is TRUE while a carton blocks the eye.</p>
+<ul>
+<li><code>Box_Count</code> goes up by 1 each time a carton <b>arrives</b> at the eye (rising edge). A carton sitting on the eye counts once.</li>
+<li><code>Long_Box</code> latches on if the eye stays blocked for <b>1.5 s</b> without a break (an overlong carton, two cartons touching, or a jam).</li>
+<li><code>Gap_Fault</code> latches on if a carton arrives less than <b>1.0 s</b> after the previous carton cleared the eye. The <b>first carton after power-up</b> has no carton in front of it, so it can never cause a gap fault, however soon it arrives.</li>
+<li><code>Reset_PB</code> clears both faults. If the eye is still blocked long enough, <code>Long_Box</code> comes straight back.</li>
+<li><code>Line_Stop</code> is on while either fault is latched.</li>
+</ul>
+<p class="note">Scan time is 100 ms.</p>`,
+  tags: [
+    { name: 'Box_PE', type: 'BOOL', dir: 'in', d: 'TRUE = eye blocked' },
+    { name: 'Reset_PB', type: 'BOOL', dir: 'in', d: 'Fault reset' },
+    { name: 'Box_Count', type: 'DINT', dir: 'out', d: 'Cartons seen' },
+    { name: 'Long_Box', type: 'BOOL', dir: 'out', d: 'Eye blocked 1.5 s' },
+    { name: 'Gap_Fault', type: 'BOOL', dir: 'out', d: 'Gap under 1.0 s' },
+    { name: 'Line_Stop', type: 'BOOL', dir: 'out', d: 'Stop the feed conveyor' },
+    { name: 'Gap_Tmr', type: 'FBD_TIMER', dir: 'int', d: 'TONR, time the eye has been clear' },
+    { name: 'Long_Tmr', type: 'FBD_TIMER', dir: 'int', d: 'TONR, time the eye has been blocked' },
+    { name: 'PE_Prev', type: 'BOOL', dir: 'int', d: 'Box_PE last scan' },
+    { name: 'Box_Edge', type: 'BOOL', dir: 'int', d: 'Carton arrived this scan' },
+    { name: 'Seen_Box', type: 'BOOL', dir: 'int', d: 'A carton has been seen since power-up' }],
+  starter: `Box_Edge := Box_PE AND NOT PE_Prev;\nPE_Prev := Box_PE;\n\nLong_Tmr.PRE := 1500;\nLong_Tmr.TimerEnable := Box_PE;\nTONR(Long_Tmr);\n`,
+  hints: ['A gap is the time the eye is clear. A TONR enabled by NOT Box_PE times it, and it resets the scan a carton arrives, so check Gap_Tmr.DN on the arrival edge <b>before</b> calling TONR on that scan.', 'Keep a Seen_Box flag that is set by the first arrival. Only check the gap when Seen_Box was already on, and set it after the check.'],
+  solution: `// carton arrival
+Box_Edge := Box_PE AND NOT PE_Prev;
+PE_Prev := Box_PE;
+
+// reset first, so a fault that is still true latches again below
+IF Reset_PB THEN
+  Long_Box := FALSE;
+  Gap_Fault := FALSE;
+END_IF;
+
+// count and check the gap on arrival, using last scan's gap timer
+IF Box_Edge THEN
+  Box_Count := Box_Count + 1;
+  IF Seen_Box AND NOT Gap_Tmr.DN THEN
+    Gap_Fault := TRUE;
+  END_IF;
+  Seen_Box := TRUE;
+END_IF;
+
+// time the gap (eye clear) and the carton (eye blocked)
+Gap_Tmr.PRE := 1000;
+Gap_Tmr.TimerEnable := NOT Box_PE;
+TONR(Gap_Tmr);
+
+Long_Tmr.PRE := 1500;
+Long_Tmr.TimerEnable := Box_PE;
+TONR(Long_Tmr);
+
+IF Long_Tmr.DN THEN
+  Long_Box := TRUE;
+END_IF;
+
+Line_Stop := Long_Box OR Gap_Fault;
+`,
+  tests: [
+    { name: 'Good cartons, good gaps', dt: 100, steps: [[3, {}], [5, { Box_PE: true }], [15, { Box_PE: false }], [8, { Box_PE: true }], [15, { Box_PE: false }], [6, { Box_PE: true }], [5, { Box_PE: false }]] },
+    { name: 'Tight gap trips, reset clears', dt: 100, steps: [[2, {}], [5, { Box_PE: true }], [4, { Box_PE: false }], [3, { Box_PE: true }], [3, { Box_PE: false }], [3, { Reset_PB: true }], [3, { Reset_PB: false }], [15, {}], [5, { Box_PE: true }], [5, { Box_PE: false }]] },
+    { name: 'First carton right after power-up', hidden: true, dt: 100, steps: [[3, {}], [4, { Box_PE: true }], [20, { Box_PE: false }], [5, { Box_PE: true }], [5, { Box_PE: false }]] },
+    { name: 'Carton on the eye from the first scan', hidden: true, dt: 100, steps: [[4, { Box_PE: true }], [4, { Box_PE: false }], [4, { Box_PE: true }], [4, { Box_PE: false }]] },
+    { name: 'Long carton, reset while still blocked', hidden: true, dt: 100, steps: [[2, {}], [20, { Box_PE: true }], [3, { Reset_PB: true }], [3, { Box_PE: false }], [3, { Reset_PB: false }], [15, {}], [10, { Box_PE: true }], [12, { Box_PE: false }]] }]
+},
+{
+  id: 'hourly-production', title: 'Hourly production buckets (24-hour rolling)', diff: 'Hard', topics: ['Arrays', 'Counters', 'Production tracking', 'MOD'],
+  desc: `<p>The line HMI shows a bar chart of parts made in each hour of the last day. Keep the counts in <code>Hour_Count</code> (<code>ARRAY[0..23] OF DINT</code>), one bucket per hour of the clock. <code>Clock_Hour</code> is the controller's wall-clock hour (read with GSV), normally 0–23. Each rising edge of <code>Part_PE</code> is one part.</p>
+<ul>
+<li>A part adds 1 to the bucket of the current hour. <code>Last_Hour</code> holds the last good clock hour and is the current hour.</li>
+<li>When the hour moves <b>forward</b>, the new hour's bucket still holds yesterday's count, so clear it before counting into it. If the clock jumps forward several hours (the controller was off, or the clock was corrected), clear <b>every bucket from the one after <code>Last_Hour</code> up to the new hour</b>, wrapping 23 → 0. A part on the same scan as the hour change counts in the new hour.</li>
+<li>A move of <b>1 to 12 hours forward</b> (counting round midnight) is a forward move. A bigger move is the clock being <b>set back</b> (for example 2 → 1 at the end of daylight saving): clear nothing, and just carry on counting in the new hour.</li>
+<li>If <code>Clock_Hour</code> is outside 0–23, set <code>Clock_Fault</code>, leave <code>Last_Hour</code> alone and keep counting into it. The controller must not fault.</li>
+<li><code>Reset_PB</code> clears all 24 buckets.</li>
+<li>Every scan: <code>This_Hour</code> is the current hour's count, <code>Last_24h</code> is the total of all 24 buckets and <code>Best_Hour</code> is the hour with the highest count. A tie goes to the <b>lowest</b> hour number, and all zeros gives 0.</li>
+</ul>`,
+  tags: [
+    { name: 'Part_PE', type: 'BOOL', dir: 'in', d: 'Pulses once per part' },
+    { name: 'Clock_Hour', type: 'DINT', dir: 'in', d: 'Wall-clock hour 0..23' },
+    { name: 'Reset_PB', type: 'BOOL', dir: 'in', d: 'Clear all buckets' },
+    { name: 'Hour_Count', type: 'DINT', dim: 24, dir: 'out', d: 'ARRAY[0..23] OF DINT' },
+    { name: 'This_Hour', type: 'DINT', dir: 'out', d: 'Parts this hour' },
+    { name: 'Last_24h', type: 'DINT', dir: 'out', d: 'Total of all buckets' },
+    { name: 'Best_Hour', type: 'DINT', dir: 'out', d: 'Hour with the most parts' },
+    { name: 'Clock_Fault', type: 'BOOL', dir: 'out', d: 'Clock_Hour out of range' },
+    { name: 'Last_Hour', type: 'DINT', dir: 'int', d: 'Last good clock hour' },
+    { name: 'PE_Prev', type: 'BOOL', dir: 'int', d: 'Part_PE last scan' },
+    { name: 'Part_Edge', type: 'BOOL', dir: 'int', d: 'Part this scan' },
+    { name: 'Steps', type: 'DINT', dir: 'int', d: 'Hours moved forward' },
+    { name: 'h', type: 'DINT', dir: 'int', d: 'Bucket index' },
+    { name: 'i', type: 'DINT', dir: 'int', d: 'Loop index' }],
+  starter: `Part_Edge := Part_PE AND NOT PE_Prev;\nPE_Prev := Part_PE;\n\nClock_Fault := (Clock_Hour < 0) OR (Clock_Hour > 23);\n\n// on an hour change, clear the buckets you move into ...\n`,
+  hints: ['Steps := Clock_Hour − Last_Hour, plus 24 if that is negative, is how far forward the clock moved. 23 → 0 gives 1, and 2 → 1 gives 23, which is the set-back case.', 'Clear with FOR i := 1 TO Steps, bucket (Last_Hour + i) MOD 24. For Best_Hour, start at 0 and only move on a strictly greater count.'],
+  solution: `// one part per rising edge
+Part_Edge := Part_PE AND NOT PE_Prev;
+PE_Prev := Part_PE;
+
+// never index the array with a bad clock
+Clock_Fault := (Clock_Hour < 0) OR (Clock_Hour > 23);
+
+// hour change: clear every bucket we move into
+IF NOT Clock_Fault AND (Clock_Hour <> Last_Hour) THEN
+  Steps := Clock_Hour - Last_Hour;
+  IF Steps < 0 THEN
+    Steps := Steps + 24;
+  END_IF;
+  IF Steps <= 12 THEN
+    FOR i := 1 TO Steps DO
+      h := (Last_Hour + i) MOD 24;
+      Hour_Count[h] := 0;
+    END_FOR;
+  END_IF;
+  Last_Hour := Clock_Hour;
+END_IF;
+
+IF Reset_PB THEN
+  FOR i := 0 TO 23 DO
+    Hour_Count[i] := 0;
+  END_FOR;
+END_IF;
+
+IF Part_Edge THEN
+  Hour_Count[Last_Hour] := Hour_Count[Last_Hour] + 1;
+END_IF;
+
+// totals for the HMI
+Last_24h := 0;
+Best_Hour := 0;
+FOR i := 0 TO 23 DO
+  Last_24h := Last_24h + Hour_Count[i];
+  IF Hour_Count[i] > Hour_Count[Best_Hour] THEN
+    Best_Hour := i;
+  END_IF;
+END_FOR;
+This_Hour := Hour_Count[Last_Hour];
+`,
+  tests: (() => {
+    const P = n => Array.from({ length: n }, () => [[1, { Part_PE: true }], [1, { Part_PE: false }]]).flat();
+    const walk = (a, b) => { const s = []; for (let x = a; x !== b; x = (x + 1) % 24) s.push([1, { Clock_Hour: x }]); return s; };
+    return [
+    { name: 'Counts go into the current hour', steps: [[1, { Clock_Hour: 8 }], ...P(3), [1, { Clock_Hour: 9 }], ...P(2), [1, { Clock_Hour: 10 }], ...P(4)] },
+    { name: 'A new day clears yesterday\'s hour', steps: [[1, { Clock_Hour: 22 }], ...P(2), [1, { Clock_Hour: 23 }], ...P(1), [1, { Clock_Hour: 0 }], ...P(3), ...walk(1, 22), [1, { Clock_Hour: 22 }], ...P(1), [1, { Clock_Hour: 23 }]] },
+    { name: 'Clock jump clears the skipped hours', hidden: true, steps: [[1, { Clock_Hour: 5 }], ...P(2), [1, { Clock_Hour: 6 }], ...P(3), [1, { Clock_Hour: 7 }], ...P(1), ...walk(8, 4), [1, { Clock_Hour: 4 }], [1, { Clock_Hour: 8 }], ...P(2)] },
+    { name: 'Bad clock value, clock set back', hidden: true, steps: [[1, { Clock_Hour: 14 }], ...P(2), [1, { Clock_Hour: 99 }], ...P(1), [1, { Clock_Hour: -1 }], ...P(1), [1, { Clock_Hour: 15 }], ...P(2), [1, { Clock_Hour: 14 }], ...P(1)] },
+    { name: 'Ties, reset, part on the hour change', hidden: true, steps: [[1, { Clock_Hour: 20 }], ...P(2), [1, { Clock_Hour: 21 }], ...P(2), [1, { Reset_PB: true }], [1, { Reset_PB: false }], ...P(1), [1, { Clock_Hour: 22, Part_PE: true }], [1, { Part_PE: false }], ...P(1)] }];
+  })()
 }
+
 ];
 
 PROBLEMS.push(...NEW);
@@ -5696,6 +5845,14 @@ PROBLEMS.push(...NEW);
 'vacuum-pumpdown': {
   how: ['One TONR times steps 10, 20 and 30. Its enable is Step = Last_Step, and Last_Step is saved right after the call, so on the scan after any step change the enable is FALSE and ACC goes back to 0. That gives every step its own full time, and PRE is set from the step before the call.', 'Step 30 does nothing but wait 1 s with both valves shut. Because the outputs are decoded from Step after the CASE, the roughing valve closes on the same scan the step becomes 30, and the high-vacuum valve only opens in 40, so the two lines can never be open together.', 'Stop is applied after the CASE and skips step 90, so a stop can never hide a fault, and Fault_Code is only cleared by the reset branch. Start is an edge, so a button held through a reset does not restart the pump-down.', 'Ready_Tmr is enabled by Step = 40 AND Pressure_um <= 1.0. A TONR clears the moment its enable drops, so a single reading above 1 micron starts the 2 s again, and leaving step 40 drops Vac_Ready at once.'],
   pitfalls: ['A step timer that is not reset between steps, so a slow roughing step eats into the blower\'s 30 s and faults it early.', 'Opening HiVac_Valve straight from step 20 (no crossover wait), or setting the valves inside the CASE so an old valve stays on after a step change.', 'Using Start_PB as a level, so a button held through a reset restarts the furnace, or a retentive ready timer that adds up broken spells at vacuum.']
+},
+'carton-gap-length': {
+  how: ['The gap is simply how long the eye has been clear, so Gap_Tmr is a TONR enabled by NOT Box_PE. It resets on the very scan a carton arrives, which is why the gap check sits on the arrival edge above the TONR call: it reads DN as it was at the end of the gap.', 'Seen_Box is the "is there a carton in front of this one" flag. It is checked before it is set, so the first carton after power-up (when the gap timer has had no time to run) never trips.', 'Long_Tmr is a TONR enabled by Box_PE, so any break in the beam restarts the 1.5 s. The faults are latched with IF ... THEN ... := TRUE and cleared only by the reset, which runs first so a fault that is still true comes straight back.', 'Box_Count counts the arrival edge, not the level, so a carton sitting on the eye, or a jam, counts once.'],
+  pitfalls: ['Checking Gap_Tmr.DN after calling TONR on the arrival scan: the timer has just been reset, so every carton looks like a gap fault.', 'No first-carton flag, so a carton that arrives in the first second after power-up trips a gap fault with nothing in front of it.', 'Counting while Box_PE is TRUE instead of on the edge, or putting the reset after the latch so a still-long carton reads clear for a scan.']
+},
+'hourly-production': {
+  how: ['(Clock_Hour − Last_Hour), plus 24 if negative, is how far the clock moved forward round the dial. Midnight (23 → 0) is 1 step, a 4-hour outage is 4 steps, and the one-hour set-back at the end of daylight saving shows up as 23 steps, so the 12-hour split tells a jump forward from a set-back.', 'The FOR loop clears bucket (Last_Hour + i) MOD 24 for i = 1..Steps. MOD does the wrap, so a jump from 22 to 2 clears 23, 0, 1 and 2, and every skipped hour loses yesterday\'s count, not just the new one.', 'The clock is range-checked before it is ever used as an index. A bad value just sets Clock_Fault; Last_Hour keeps the last good hour, so parts are still counted and Hour_Count[Last_Hour] can never be out of range (which on a real controller is a major fault).', 'The hour change and reset are handled before the part is counted, so a part on the same scan as the hour change lands in the new hour. Best_Hour starts at 0 and only moves on a strictly greater count, which gives ties to the lowest hour.'],
+  pitfalls: ['Clearing only the new hour\'s bucket, so after a clock jump the skipped hours still show yesterday\'s counts and Last_24h is too high.', 'Indexing Hour_Count[Clock_Hour] directly, so a bad clock value (99 or −1) major-faults the controller.', 'Treating every hour change as forward, so setting the clock back one hour wipes 23 hours of production, or using >= for Best_Hour so a tie goes to the later hour.']
 }
 };
 if (typeof module !== 'undefined') module.exports = EXPLAIN;
@@ -6004,6 +6161,10 @@ const LADDER = {
   sol: `XIO(A_Bad) XIO(B_Bad) GEQ(PT_A,PT_B) BST MOV(PT_A,PV) NXB MOV(1,Source) BND;\nXIO(A_Bad) XIO(B_Bad) LES(PT_A,PT_B) BST MOV(PT_B,PV) NXB MOV(2,Source) BND;\nXIO(A_Bad) XIC(B_Bad) BST MOV(PT_A,PV) NXB MOV(1,Source) BND;\nXIC(A_Bad) XIO(B_Bad) BST MOV(PT_B,PV) NXB MOV(2,Source) BND;\nXIC(A_Bad) XIC(B_Bad) BST MOV(0,Source) NXB OTE(Both_Bad) BND;\nSUB(PT_A,PT_B,Diff);\nABS(Diff,Diff);\nXIO(A_Bad) XIO(B_Bad) GRT(Diff,5.0) OTE(Deviation_Alm);`,
   how: ['Rungs 0–4 cover the four combinations of the quality bits, one rung each, so exactly one of them is true on any scan. Rungs 0 and 1 split the both-good case with GEQ / LES, and GEQ gives the tie to A.', 'Rung 4 has no MOV into PV: when both are bad nothing writes PV, so it keeps the last good value. Both_Bad is an OTE on the same rung, so it drops as soon as either transmitter comes back.', 'Rungs 5 and 6 build the absolute difference in a REAL work tag. Rung 7 puts XIO of both quality bits in series with GRT 5.0, so a bad transmitter cannot raise the deviation alarm and exactly 5.0 does not.'],
   tags: [{ name: 'Diff', type: 'REAL', dir: 'int', d: 'Absolute A − B difference (ladder)' }]
+},
+'carton-gap-length': {
+  sol: `XIC(Reset_PB) BST OTU(Long_Box) NXB OTU(Gap_Fault) BND;\nXIC(Box_PE) ONS(PE_Prev) BST ADD(Box_Count,1,Box_Count) NXB XIC(Seen_Box) XIO(Gap_Tmr.DN) OTL(Gap_Fault) NXB OTL(Seen_Box) BND;\nXIO(Box_PE) TON(Gap_Tmr,1000,0);\nXIC(Box_PE) TON(Long_Tmr,1500,0);\nXIC(Long_Tmr.DN) OTL(Long_Box);\nBST XIC(Long_Box) NXB XIC(Gap_Fault) BND OTE(Line_Stop);`,
+  how: ['Rung 0 unlatches both faults on reset. It comes first, so rung 4 can latch Long_Box again on the same scan if the carton is still long.', 'Rung 1 is the arrival: ONS makes a one-scan pulse that adds 1 to the count, checks the gap and sets Seen_Box. Branches run top to bottom, so the Seen_Box check sees last scan\'s value and the first carton can\'t trip.', 'The gap check in rung 1 reads Gap_Tmr.DN before rung 2 resets the timer, because the TON rung for the clear eye sits below it. Swap the two rungs and every carton trips.', 'Rung 3 times the blocked eye with a TON, which resets the moment the beam clears, and rung 4 latches Long_Box from its DN bit.']
 }
 };
 
