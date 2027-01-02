@@ -5398,7 +5398,131 @@ This_Hour := Hour_Count[Last_Hour];
     { name: 'Bad clock value, clock set back', hidden: true, steps: [[1, { Clock_Hour: 14 }], ...P(2), [1, { Clock_Hour: 99 }], ...P(1), [1, { Clock_Hour: -1 }], ...P(1), [1, { Clock_Hour: 15 }], ...P(2), [1, { Clock_Hour: 14 }], ...P(1)] },
     { name: 'Ties, reset, part on the hour change', hidden: true, steps: [[1, { Clock_Hour: 20 }], ...P(2), [1, { Clock_Hour: 21 }], ...P(2), [1, { Reset_PB: true }], [1, { Reset_PB: false }], ...P(1), [1, { Clock_Hour: 22, Part_PE: true }], [1, { Part_PE: false }], ...P(1)] }];
   })()
+},
+{
+  id: 'auto-lube-parts', title: 'Auto-lube every N parts with pressure proof', diff: 'Easy', topics: ['Counters', 'Timers', 'Edge detection', 'Maintenance'],
+  desc: `<p>A press line greases its slides automatically. Every <code>Lube_Interval</code> parts it runs the grease pump for one shot, and a pressure switch proves that grease actually reached the manifold.</p>
+<ul>
+<li>Each rising edge of <code>Part_PE</code> adds 1 to <code>Parts_Since</code>. A part eye held on counts once.</li>
+<li>When <code>Parts_Since</code> reaches <code>Lube_Interval</code> and no shot is running, start a shot: turn on <code>Lube_Pump</code>, set <code>Parts_Since</code> to 0 and add 1 to <code>Lube_Count</code>. Parts made during a shot count toward the next one.</li>
+<li>A shot runs the pump for <b>2 s</b> (use the <code>Lube_Tmr</code> TONR), then turns it off. If the parts for the next shot are already in, the next shot starts right after (give the timer a scan to reset).</li>
+<li>If <code>Lube_PS</code> was not on at any moment while the pump ran, latch <code>Lube_Fault</code> when the shot ends (blocked line or empty reservoir). A short blip of pressure is enough. <code>Reset_PB</code> clears the fault. The fault does not stop the lubing.</li>
+<li>If <code>Lube_Interval</code> is 0 or less, auto-lube is off: keep counting parts but never start a shot.</li>
+</ul><p class="note">Scan time is 100 ms.</p>`,
+  tags: [
+    { name: 'Part_PE', type: 'BOOL', dir: 'in', d: 'Part made' },
+    { name: 'Lube_Interval', type: 'DINT', dir: 'in', d: 'Parts between shots' },
+    { name: 'Lube_PS', type: 'BOOL', dir: 'in', d: 'Grease pressure switch' },
+    { name: 'Reset_PB', type: 'BOOL', dir: 'in', d: 'Fault reset' },
+    { name: 'Lube_Pump', type: 'BOOL', dir: 'out', d: 'Grease pump' },
+    { name: 'Parts_Since', type: 'DINT', dir: 'out', d: 'Parts since last shot' },
+    { name: 'Lube_Count', type: 'DINT', dir: 'out', d: 'Shots given' },
+    { name: 'Lube_Fault', type: 'BOOL', dir: 'out', d: 'No pressure on a shot' },
+    { name: 'PE_Prev', type: 'BOOL', dir: 'int', d: 'Part_PE last scan' },
+    { name: 'Part_Edge', type: 'BOOL', dir: 'int', d: 'Part this scan' },
+    { name: 'PS_Seen', type: 'BOOL', dir: 'int', d: 'Pressure seen this shot' },
+    { name: 'Lube_Tmr', type: 'FBD_TIMER', dir: 'int', d: 'TONR, 2 s shot' }],
+  starter: `Part_Edge := Part_PE AND NOT PE_Prev;\nPE_Prev := Part_PE;\n\n// count parts, start a shot, time it, check the pressure ...\n`,
+  hints: ['Start a shot only when NOT Lube_Pump AND NOT Lube_Tmr.DN AND Lube_Interval > 0 AND Parts_Since >= Lube_Interval. The DN check gives the timer one scan with its enable off, so it resets before the next shot.', 'Clear PS_Seen when a shot starts and set it whenever the pump is on and Lube_PS is on. When the timer is done, turn the pump off and latch the fault if PS_Seen is still FALSE.'],
+  solution: `// one count per part
+Part_Edge := Part_PE AND NOT PE_Prev;
+PE_Prev := Part_PE;
+IF Part_Edge THEN
+  Parts_Since := Parts_Since + 1;
+END_IF;
+
+IF Reset_PB THEN
+  Lube_Fault := FALSE;
+END_IF;
+
+// start a shot (the DN check lets the timer reset between shots)
+IF NOT Lube_Pump AND NOT Lube_Tmr.DN AND (Lube_Interval > 0) AND (Parts_Since >= Lube_Interval) THEN
+  Lube_Pump := TRUE;
+  Parts_Since := 0;
+  Lube_Count := Lube_Count + 1;
+  PS_Seen := FALSE;
+END_IF;
+
+// remember any pressure during the shot
+IF Lube_Pump AND Lube_PS THEN
+  PS_Seen := TRUE;
+END_IF;
+
+Lube_Tmr.PRE := 2000;
+Lube_Tmr.TimerEnable := Lube_Pump;
+TONR(Lube_Tmr);
+
+// end of shot
+IF Lube_Tmr.DN THEN
+  Lube_Pump := FALSE;
+  IF NOT PS_Seen THEN
+    Lube_Fault := TRUE;
+  END_IF;
+END_IF;
+`,
+  tests: (() => {
+    const P = n => Array.from({ length: n }, () => [[1, { Part_PE: true }], [1, { Part_PE: false }]]).flat();
+    return [
+    { name: 'Shot every 3 parts, pressure proves', dt: 100, steps: [[2, { Lube_Interval: 3 }], ...P(2), [3, {}], [1, { Part_PE: true }], [1, { Part_PE: false }], [5, { Lube_PS: true }], [8, { Lube_PS: false }], [10, {}], ...P(3), [5, { Lube_PS: true }], [20, { Lube_PS: false }]] },
+    { name: 'No pressure latches the fault, reset clears it', dt: 100, steps: [[2, { Lube_Interval: 2 }], ...P(2), [10, {}], [15, {}], [3, { Reset_PB: true }], [3, { Reset_PB: false }]] },
+    { name: 'Part eye held on', hidden: true, dt: 100, steps: [[2, { Lube_Interval: 3 }], [10, { Part_PE: true }], [3, { Part_PE: false }], [10, { Part_PE: true }], [3, { Part_PE: false }]] },
+    { name: 'Interval 0 turns auto-lube off', hidden: true, dt: 100, steps: [[3, {}], ...P(4), [5, {}], [2, { Lube_Interval: -1 }], ...P(2), [5, {}]] },
+    { name: 'Pressure blip, parts during a shot', hidden: true, dt: 100, steps: [[2, { Lube_Interval: 3 }], ...P(3), [4, {}], [2, { Lube_PS: true }], [2, { Lube_PS: false }], ...P(2), [2, {}], [10, {}], ...P(1), [10, {}]] },
+    { name: 'Next shot due as one ends', hidden: true, dt: 100, steps: [[2, { Lube_Interval: 2, Lube_PS: true }], ...P(2), [3, {}], ...P(2), [20, {}], [8, {}], [15, {}]] }];
+  })()
+},
+{
+  id: 'analog-spike-reject', title: 'Analog spike rejection (hold up to 2 scans)', diff: 'Medium', topics: ['Analog', 'Filtering', 'ABS'],
+  desc: `<p>A furnace thermocouple sometimes throws a one- or two-scan spike when a nearby contactor switches. A lag filter would smear the spike into the PV, so instead reject it: hold the last good value while a reading jumps too far, but accept the new value if the jump lasts, because then it is a real change.</p>
+<ul>
+<li>On the first scan (<code>Init_Done</code> FALSE) set <code>Filtered_PV</code> to <code>Raw_PV</code>.</li>
+<li>If <code>Raw_PV</code> is within <code>Max_Step</code> of <code>Filtered_PV</code> (the last <b>accepted</b> value, up or down, exactly <code>Max_Step</code> counts as within), accept it: <code>Filtered_PV := Raw_PV</code>.</li>
+<li>If it is further away, hold <code>Filtered_PV</code> and add 1 to <code>Hold_Scans</code>. On the <b>3rd scan in a row</b> that is too far away, accept <code>Raw_PV</code> after all.</li>
+<li>If the reading comes back within <code>Max_Step</code> after 1 or 2 held scans, that was a spike: add 1 to <code>Spike_Count</code>. Any accepted value sets <code>Hold_Scans</code> back to 0.</li>
+<li><code>Spike_Active</code> is TRUE on the scans where the value is being held.</li>
+</ul>`,
+  tags: [
+    { name: 'Raw_PV', type: 'REAL', dir: 'in', d: 'Raw temperature' },
+    { name: 'Max_Step', type: 'REAL', dir: 'in', d: 'Largest believable change per scan' },
+    { name: 'Filtered_PV', type: 'REAL', dir: 'out', d: 'Spike-free value' },
+    { name: 'Spike_Active', type: 'BOOL', dir: 'out', d: 'Holding this scan' },
+    { name: 'Spike_Count', type: 'DINT', dir: 'out', d: 'Spikes rejected' },
+    { name: 'Hold_Scans', type: 'DINT', dir: 'int', d: 'Scans in a row too far away' },
+    { name: 'Init_Done', type: 'BOOL', dir: 'int', d: 'First scan done' }],
+  starter: `IF NOT Init_Done THEN\n  Filtered_PV := Raw_PV;\n  Init_Done := TRUE;\nEND_IF;\n\n// compare with the last accepted value ...\n`,
+  hints: ['Compare Raw_PV with Filtered_PV, not with last scan\'s Raw_PV. Otherwise a two-scan spike looks like a steady reading on its second scan.', 'ABS(Raw_PV − Filtered_PV) <= Max_Step covers both directions. In that branch, Hold_Scans > 0 means the reading just came back from a spike; count it before you zero Hold_Scans.'],
+  solution: `// start from the first reading
+IF NOT Init_Done THEN
+  Filtered_PV := Raw_PV;
+  Init_Done := TRUE;
+END_IF;
+
+IF ABS(Raw_PV - Filtered_PV) <= Max_Step THEN
+  // believable: accept, and count a spike we just rode out
+  IF Hold_Scans > 0 THEN
+    Spike_Count := Spike_Count + 1;
+  END_IF;
+  Filtered_PV := Raw_PV;
+  Hold_Scans := 0;
+ELSE
+  // too far: hold, unless it has lasted 3 scans
+  Hold_Scans := Hold_Scans + 1;
+  IF Hold_Scans >= 3 THEN
+    Filtered_PV := Raw_PV;
+    Hold_Scans := 0;
+  END_IF;
+END_IF;
+
+Spike_Active := Hold_Scans > 0;
+`,
+  tests: [
+    { name: 'One-scan spike, then a real step', steps: [[3, { Raw_PV: 500.0, Max_Step: 10.0 }], [1, { Raw_PV: 900.0 }], [1, { Raw_PV: 502.0 }], [1, { Raw_PV: 504.0 }], [1, { Raw_PV: 560.0 }], [1, {}], [1, {}], [1, {}], [1, { Raw_PV: 565.0 }]] },
+    { name: 'Steady ramp is never held', steps: [[2, { Raw_PV: 100.0, Max_Step: 10.0 }], [1, { Raw_PV: 108.0 }], [1, { Raw_PV: 116.0 }], [1, { Raw_PV: 124.0 }], [1, { Raw_PV: 132.0 }], [1, { Raw_PV: 140.0 }]] },
+    { name: 'Two-scan spike', hidden: true, steps: [[3, { Raw_PV: 500.0, Max_Step: 10.0 }], [1, { Raw_PV: 900.0 }], [1, {}], [1, { Raw_PV: 501.0 }], [2, {}]] },
+    { name: 'Isolated spikes, down and up', hidden: true, steps: [[2, { Raw_PV: 300.0, Max_Step: 5.0 }], [1, { Raw_PV: 0.0 }], [1, { Raw_PV: 300.0 }], [1, { Raw_PV: 700.0 }], [1, { Raw_PV: 301.0 }], [1, { Raw_PV: -50.0 }], [1, { Raw_PV: 302.0 }], [1, { Raw_PV: 307.0 }], [1, { Raw_PV: 312.0 }], [1, { Raw_PV: 312.0 }]] },
+    { name: 'First scan far from zero', hidden: true, steps: [[1, { Raw_PV: 1200.0, Max_Step: 20.0 }], [1, {}], [1, { Raw_PV: 1220.0 }], [1, { Raw_PV: 1100.0 }], [1, { Raw_PV: 1100.0 }], [1, { Raw_PV: 1100.0 }], [1, { Raw_PV: 1095.0 }]] }]
 }
+
 
 ];
 
@@ -5853,6 +5977,14 @@ PROBLEMS.push(...NEW);
 'hourly-production': {
   how: ['(Clock_Hour − Last_Hour), plus 24 if negative, is how far the clock moved forward round the dial. Midnight (23 → 0) is 1 step, a 4-hour outage is 4 steps, and the one-hour set-back at the end of daylight saving shows up as 23 steps, so the 12-hour split tells a jump forward from a set-back.', 'The FOR loop clears bucket (Last_Hour + i) MOD 24 for i = 1..Steps. MOD does the wrap, so a jump from 22 to 2 clears 23, 0, 1 and 2, and every skipped hour loses yesterday\'s count, not just the new one.', 'The clock is range-checked before it is ever used as an index. A bad value just sets Clock_Fault; Last_Hour keeps the last good hour, so parts are still counted and Hour_Count[Last_Hour] can never be out of range (which on a real controller is a major fault).', 'The hour change and reset are handled before the part is counted, so a part on the same scan as the hour change lands in the new hour. Best_Hour starts at 0 and only moves on a strictly greater count, which gives ties to the lowest hour.'],
   pitfalls: ['Clearing only the new hour\'s bucket, so after a clock jump the skipped hours still show yesterday\'s counts and Last_24h is too high.', 'Indexing Hour_Count[Clock_Hour] directly, so a bad clock value (99 or −1) major-faults the controller.', 'Treating every hour change as forward, so setting the clock back one hour wipes 23 hours of production, or using >= for Best_Hour so a tie goes to the later hour.']
+},
+'auto-lube-parts': {
+  how: ['Part_Edge makes each part count once, however long the eye stays blocked. Parts keep counting during a shot, so a fast line never loses track of when the next shot is due.', 'A shot starts only when the pump is off AND Lube_Tmr.DN is off. When a shot ends, DN is still TRUE until the timer is called once with its enable FALSE, so this check gives the TONR one scan to reset. Without it, a shot that is due straight away would start and stop on the same scan.', 'PS_Seen is cleared as the shot starts and set on any scan with the pump and the pressure switch both on, so a short blip proves the shot. The fault is judged once, when the shot ends, and is latched with IF ... THEN ... := TRUE so only Reset_PB clears it.', 'The Lube_Interval > 0 check turns auto-lube off for 0 or a negative value. Without it, Parts_Since >= 0 is always true and the pump would run shot after shot.'],
+  pitfalls: ['Counting while Part_PE is TRUE instead of on the edge, so one slow part adds a count every scan.', 'Restarting the pump on the scan after a shot ends without letting the timer reset, so the next shot is over before it starts.', 'Checking Lube_PS only at the end of the shot (or needing it on the whole time), or letting an interval of 0 run the pump nonstop.']
+},
+'analog-spike-reject': {
+  how: ['Every test is against Filtered_PV, the last value that was accepted. A spike that sits at the same wrong reading for two scans is still far from Filtered_PV on the second scan, so it is still held.', 'ABS(Raw_PV − Filtered_PV) <= Max_Step catches jumps in both directions with one compare. A real change that is slower than Max_Step per scan is accepted every scan, because Filtered_PV moves with it.', 'Hold_Scans counts scans in a row that are too far away. On the 3rd it gives up and accepts the new value, so a real step only costs 2 scans of delay. Any accepted value sets Hold_Scans to 0, so separate spikes never add up to 3.', 'When a reading comes back within Max_Step while Hold_Scans > 0, the reading spiked and came back, so Spike_Count goes up before Hold_Scans is cleared. A step that was accepted on its 3rd scan already zeroed Hold_Scans, so it is never counted as a spike.'],
+  pitfalls: ['Comparing Raw_PV with last scan\'s Raw_PV, so the second scan of a two-scan spike looks steady and gets accepted.', 'Not clearing Hold_Scans on a good reading, so three separate one-scan spikes add up and the third one is accepted.', 'Testing Raw_PV − Filtered_PV > Max_Step without ABS, so downward spikes (a thermocouple dropping out) pass straight through.']
 }
 };
 if (typeof module !== 'undefined') module.exports = EXPLAIN;
@@ -6165,6 +6297,15 @@ const LADDER = {
 'carton-gap-length': {
   sol: `XIC(Reset_PB) BST OTU(Long_Box) NXB OTU(Gap_Fault) BND;\nXIC(Box_PE) ONS(PE_Prev) BST ADD(Box_Count,1,Box_Count) NXB XIC(Seen_Box) XIO(Gap_Tmr.DN) OTL(Gap_Fault) NXB OTL(Seen_Box) BND;\nXIO(Box_PE) TON(Gap_Tmr,1000,0);\nXIC(Box_PE) TON(Long_Tmr,1500,0);\nXIC(Long_Tmr.DN) OTL(Long_Box);\nBST XIC(Long_Box) NXB XIC(Gap_Fault) BND OTE(Line_Stop);`,
   how: ['Rung 0 unlatches both faults on reset. It comes first, so rung 4 can latch Long_Box again on the same scan if the carton is still long.', 'Rung 1 is the arrival: ONS makes a one-scan pulse that adds 1 to the count, checks the gap and sets Seen_Box. Branches run top to bottom, so the Seen_Box check sees last scan\'s value and the first carton can\'t trip.', 'The gap check in rung 1 reads Gap_Tmr.DN before rung 2 resets the timer, because the TON rung for the clear eye sits below it. Swap the two rungs and every carton trips.', 'Rung 3 times the blocked eye with a TON, which resets the moment the beam clears, and rung 4 latches Long_Box from its DN bit.']
+},
+'auto-lube-parts': {
+  sol: `XIC(Part_PE) ONS(PE_Prev) ADD(Parts_Since,1,Parts_Since);\nXIC(Reset_PB) OTU(Lube_Fault);\nXIO(Lube_Pump) XIO(Lube_Tmr.DN) GRT(Lube_Interval,0) GEQ(Parts_Since,Lube_Interval) BST OTL(Lube_Pump) NXB MOV(0,Parts_Since) NXB ADD(Lube_Count,1,Lube_Count) NXB OTU(PS_Seen) BND;\nXIC(Lube_Pump) XIC(Lube_PS) OTL(PS_Seen);\nXIC(Lube_Pump) TON(Lube_Tmr,2000,0);\nXIC(Lube_Tmr.DN) BST OTU(Lube_Pump) NXB XIO(PS_Seen) OTL(Lube_Fault) BND;`,
+  how: ['Rung 0 counts parts with an ONS, so a blocked eye counts once. Rung 1 is the fault reset, placed before the latch so a fault that is still true comes straight back.', 'Rung 2 starts a shot. XIO(Lube_Tmr.DN) keeps it from restarting on the scan the last shot ended, while the timer still shows done. The branches latch the pump, zero the part count, add a shot and clear PS_Seen.', 'Rung 3 latches PS_Seen on any scan with the pump running and pressure made. Rung 4 times the shot with a TON on the pump bit, and rung 5 ends it: unlatch the pump and, in a branch, latch Lube_Fault if no pressure was seen.']
+},
+'analog-spike-reject': {
+  sol: `XIO(Init_Done) BST MOV(Raw_PV,Filtered_PV) NXB OTL(Init_Done) BND;\nSUB(Raw_PV,Filtered_PV,Diff);\nABS(Diff,Diff);\nLEQ(Diff,Max_Step) GRT(Hold_Scans,0) ADD(Spike_Count,1,Spike_Count);\nLEQ(Diff,Max_Step) BST MOV(Raw_PV,Filtered_PV) NXB MOV(0,Hold_Scans) BND;\nGRT(Diff,Max_Step) ADD(Hold_Scans,1,Hold_Scans);\nGEQ(Hold_Scans,3) BST MOV(Raw_PV,Filtered_PV) NXB MOV(0,Hold_Scans) BND;\nGRT(Hold_Scans,0) OTE(Spike_Active);`,
+  how: ['Rung 0 loads the first reading. Rungs 1 and 2 work out the size of the jump from the last accepted value with SUB and ABS, once, so every rung below compares the same Diff.', 'Rung 3 counts a spike: the reading is believable again and Hold_Scans shows we were holding. It sits before rung 4, which accepts the value and zeroes Hold_Scans, so the count sees the old hold.', 'Rung 5 adds a held scan when the jump is too big, and rung 6 gives up on the 3rd one and accepts the new value. Rung 7 shows the hold on Spike_Active.'],
+  tags: [{ name: 'Diff', type: 'REAL', dir: 'int', d: 'Size of the jump (ladder)' }]
 }
 };
 
