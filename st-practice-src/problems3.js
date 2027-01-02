@@ -3690,7 +3690,131 @@ This_Hour := Hour_Count[Last_Hour];
     { name: 'Bad clock value, clock set back', hidden: true, steps: [[1, { Clock_Hour: 14 }], ...P(2), [1, { Clock_Hour: 99 }], ...P(1), [1, { Clock_Hour: -1 }], ...P(1), [1, { Clock_Hour: 15 }], ...P(2), [1, { Clock_Hour: 14 }], ...P(1)] },
     { name: 'Ties, reset, part on the hour change', hidden: true, steps: [[1, { Clock_Hour: 20 }], ...P(2), [1, { Clock_Hour: 21 }], ...P(2), [1, { Reset_PB: true }], [1, { Reset_PB: false }], ...P(1), [1, { Clock_Hour: 22, Part_PE: true }], [1, { Part_PE: false }], ...P(1)] }];
   })()
+},
+{
+  id: 'auto-lube-parts', title: 'Auto-lube every N parts with pressure proof', diff: 'Easy', topics: ['Counters', 'Timers', 'Edge detection', 'Maintenance'],
+  desc: `<p>A press line greases its slides automatically. Every <code>Lube_Interval</code> parts it runs the grease pump for one shot, and a pressure switch proves that grease actually reached the manifold.</p>
+<ul>
+<li>Each rising edge of <code>Part_PE</code> adds 1 to <code>Parts_Since</code>. A part eye held on counts once.</li>
+<li>When <code>Parts_Since</code> reaches <code>Lube_Interval</code> and no shot is running, start a shot: turn on <code>Lube_Pump</code>, set <code>Parts_Since</code> to 0 and add 1 to <code>Lube_Count</code>. Parts made during a shot count toward the next one.</li>
+<li>A shot runs the pump for <b>2 s</b> (use the <code>Lube_Tmr</code> TONR), then turns it off. If the parts for the next shot are already in, the next shot starts right after (give the timer a scan to reset).</li>
+<li>If <code>Lube_PS</code> was not on at any moment while the pump ran, latch <code>Lube_Fault</code> when the shot ends (blocked line or empty reservoir). A short blip of pressure is enough. <code>Reset_PB</code> clears the fault. The fault does not stop the lubing.</li>
+<li>If <code>Lube_Interval</code> is 0 or less, auto-lube is off: keep counting parts but never start a shot.</li>
+</ul><p class="note">Scan time is 100 ms.</p>`,
+  tags: [
+    { name: 'Part_PE', type: 'BOOL', dir: 'in', d: 'Part made' },
+    { name: 'Lube_Interval', type: 'DINT', dir: 'in', d: 'Parts between shots' },
+    { name: 'Lube_PS', type: 'BOOL', dir: 'in', d: 'Grease pressure switch' },
+    { name: 'Reset_PB', type: 'BOOL', dir: 'in', d: 'Fault reset' },
+    { name: 'Lube_Pump', type: 'BOOL', dir: 'out', d: 'Grease pump' },
+    { name: 'Parts_Since', type: 'DINT', dir: 'out', d: 'Parts since last shot' },
+    { name: 'Lube_Count', type: 'DINT', dir: 'out', d: 'Shots given' },
+    { name: 'Lube_Fault', type: 'BOOL', dir: 'out', d: 'No pressure on a shot' },
+    { name: 'PE_Prev', type: 'BOOL', dir: 'int', d: 'Part_PE last scan' },
+    { name: 'Part_Edge', type: 'BOOL', dir: 'int', d: 'Part this scan' },
+    { name: 'PS_Seen', type: 'BOOL', dir: 'int', d: 'Pressure seen this shot' },
+    { name: 'Lube_Tmr', type: 'FBD_TIMER', dir: 'int', d: 'TONR, 2 s shot' }],
+  starter: `Part_Edge := Part_PE AND NOT PE_Prev;\nPE_Prev := Part_PE;\n\n// count parts, start a shot, time it, check the pressure ...\n`,
+  hints: ['Start a shot only when NOT Lube_Pump AND NOT Lube_Tmr.DN AND Lube_Interval > 0 AND Parts_Since >= Lube_Interval. The DN check gives the timer one scan with its enable off, so it resets before the next shot.', 'Clear PS_Seen when a shot starts and set it whenever the pump is on and Lube_PS is on. When the timer is done, turn the pump off and latch the fault if PS_Seen is still FALSE.'],
+  solution: `// one count per part
+Part_Edge := Part_PE AND NOT PE_Prev;
+PE_Prev := Part_PE;
+IF Part_Edge THEN
+  Parts_Since := Parts_Since + 1;
+END_IF;
+
+IF Reset_PB THEN
+  Lube_Fault := FALSE;
+END_IF;
+
+// start a shot (the DN check lets the timer reset between shots)
+IF NOT Lube_Pump AND NOT Lube_Tmr.DN AND (Lube_Interval > 0) AND (Parts_Since >= Lube_Interval) THEN
+  Lube_Pump := TRUE;
+  Parts_Since := 0;
+  Lube_Count := Lube_Count + 1;
+  PS_Seen := FALSE;
+END_IF;
+
+// remember any pressure during the shot
+IF Lube_Pump AND Lube_PS THEN
+  PS_Seen := TRUE;
+END_IF;
+
+Lube_Tmr.PRE := 2000;
+Lube_Tmr.TimerEnable := Lube_Pump;
+TONR(Lube_Tmr);
+
+// end of shot
+IF Lube_Tmr.DN THEN
+  Lube_Pump := FALSE;
+  IF NOT PS_Seen THEN
+    Lube_Fault := TRUE;
+  END_IF;
+END_IF;
+`,
+  tests: (() => {
+    const P = n => Array.from({ length: n }, () => [[1, { Part_PE: true }], [1, { Part_PE: false }]]).flat();
+    return [
+    { name: 'Shot every 3 parts, pressure proves', dt: 100, steps: [[2, { Lube_Interval: 3 }], ...P(2), [3, {}], [1, { Part_PE: true }], [1, { Part_PE: false }], [5, { Lube_PS: true }], [8, { Lube_PS: false }], [10, {}], ...P(3), [5, { Lube_PS: true }], [20, { Lube_PS: false }]] },
+    { name: 'No pressure latches the fault, reset clears it', dt: 100, steps: [[2, { Lube_Interval: 2 }], ...P(2), [10, {}], [15, {}], [3, { Reset_PB: true }], [3, { Reset_PB: false }]] },
+    { name: 'Part eye held on', hidden: true, dt: 100, steps: [[2, { Lube_Interval: 3 }], [10, { Part_PE: true }], [3, { Part_PE: false }], [10, { Part_PE: true }], [3, { Part_PE: false }]] },
+    { name: 'Interval 0 turns auto-lube off', hidden: true, dt: 100, steps: [[3, {}], ...P(4), [5, {}], [2, { Lube_Interval: -1 }], ...P(2), [5, {}]] },
+    { name: 'Pressure blip, parts during a shot', hidden: true, dt: 100, steps: [[2, { Lube_Interval: 3 }], ...P(3), [4, {}], [2, { Lube_PS: true }], [2, { Lube_PS: false }], ...P(2), [2, {}], [10, {}], ...P(1), [10, {}]] },
+    { name: 'Next shot due as one ends', hidden: true, dt: 100, steps: [[2, { Lube_Interval: 2, Lube_PS: true }], ...P(2), [3, {}], ...P(2), [20, {}], [8, {}], [15, {}]] }];
+  })()
+},
+{
+  id: 'analog-spike-reject', title: 'Analog spike rejection (hold up to 2 scans)', diff: 'Medium', topics: ['Analog', 'Filtering', 'ABS'],
+  desc: `<p>A furnace thermocouple sometimes throws a one- or two-scan spike when a nearby contactor switches. A lag filter would smear the spike into the PV, so instead reject it: hold the last good value while a reading jumps too far, but accept the new value if the jump lasts, because then it is a real change.</p>
+<ul>
+<li>On the first scan (<code>Init_Done</code> FALSE) set <code>Filtered_PV</code> to <code>Raw_PV</code>.</li>
+<li>If <code>Raw_PV</code> is within <code>Max_Step</code> of <code>Filtered_PV</code> (the last <b>accepted</b> value, up or down, exactly <code>Max_Step</code> counts as within), accept it: <code>Filtered_PV := Raw_PV</code>.</li>
+<li>If it is further away, hold <code>Filtered_PV</code> and add 1 to <code>Hold_Scans</code>. On the <b>3rd scan in a row</b> that is too far away, accept <code>Raw_PV</code> after all.</li>
+<li>If the reading comes back within <code>Max_Step</code> after 1 or 2 held scans, that was a spike: add 1 to <code>Spike_Count</code>. Any accepted value sets <code>Hold_Scans</code> back to 0.</li>
+<li><code>Spike_Active</code> is TRUE on the scans where the value is being held.</li>
+</ul>`,
+  tags: [
+    { name: 'Raw_PV', type: 'REAL', dir: 'in', d: 'Raw temperature' },
+    { name: 'Max_Step', type: 'REAL', dir: 'in', d: 'Largest believable change per scan' },
+    { name: 'Filtered_PV', type: 'REAL', dir: 'out', d: 'Spike-free value' },
+    { name: 'Spike_Active', type: 'BOOL', dir: 'out', d: 'Holding this scan' },
+    { name: 'Spike_Count', type: 'DINT', dir: 'out', d: 'Spikes rejected' },
+    { name: 'Hold_Scans', type: 'DINT', dir: 'int', d: 'Scans in a row too far away' },
+    { name: 'Init_Done', type: 'BOOL', dir: 'int', d: 'First scan done' }],
+  starter: `IF NOT Init_Done THEN\n  Filtered_PV := Raw_PV;\n  Init_Done := TRUE;\nEND_IF;\n\n// compare with the last accepted value ...\n`,
+  hints: ['Compare Raw_PV with Filtered_PV, not with last scan\'s Raw_PV. Otherwise a two-scan spike looks like a steady reading on its second scan.', 'ABS(Raw_PV − Filtered_PV) <= Max_Step covers both directions. In that branch, Hold_Scans > 0 means the reading just came back from a spike; count it before you zero Hold_Scans.'],
+  solution: `// start from the first reading
+IF NOT Init_Done THEN
+  Filtered_PV := Raw_PV;
+  Init_Done := TRUE;
+END_IF;
+
+IF ABS(Raw_PV - Filtered_PV) <= Max_Step THEN
+  // believable: accept, and count a spike we just rode out
+  IF Hold_Scans > 0 THEN
+    Spike_Count := Spike_Count + 1;
+  END_IF;
+  Filtered_PV := Raw_PV;
+  Hold_Scans := 0;
+ELSE
+  // too far: hold, unless it has lasted 3 scans
+  Hold_Scans := Hold_Scans + 1;
+  IF Hold_Scans >= 3 THEN
+    Filtered_PV := Raw_PV;
+    Hold_Scans := 0;
+  END_IF;
+END_IF;
+
+Spike_Active := Hold_Scans > 0;
+`,
+  tests: [
+    { name: 'One-scan spike, then a real step', steps: [[3, { Raw_PV: 500.0, Max_Step: 10.0 }], [1, { Raw_PV: 900.0 }], [1, { Raw_PV: 502.0 }], [1, { Raw_PV: 504.0 }], [1, { Raw_PV: 560.0 }], [1, {}], [1, {}], [1, {}], [1, { Raw_PV: 565.0 }]] },
+    { name: 'Steady ramp is never held', steps: [[2, { Raw_PV: 100.0, Max_Step: 10.0 }], [1, { Raw_PV: 108.0 }], [1, { Raw_PV: 116.0 }], [1, { Raw_PV: 124.0 }], [1, { Raw_PV: 132.0 }], [1, { Raw_PV: 140.0 }]] },
+    { name: 'Two-scan spike', hidden: true, steps: [[3, { Raw_PV: 500.0, Max_Step: 10.0 }], [1, { Raw_PV: 900.0 }], [1, {}], [1, { Raw_PV: 501.0 }], [2, {}]] },
+    { name: 'Isolated spikes, down and up', hidden: true, steps: [[2, { Raw_PV: 300.0, Max_Step: 5.0 }], [1, { Raw_PV: 0.0 }], [1, { Raw_PV: 300.0 }], [1, { Raw_PV: 700.0 }], [1, { Raw_PV: 301.0 }], [1, { Raw_PV: -50.0 }], [1, { Raw_PV: 302.0 }], [1, { Raw_PV: 307.0 }], [1, { Raw_PV: 312.0 }], [1, { Raw_PV: 312.0 }]] },
+    { name: 'First scan far from zero', hidden: true, steps: [[1, { Raw_PV: 1200.0, Max_Step: 20.0 }], [1, {}], [1, { Raw_PV: 1220.0 }], [1, { Raw_PV: 1100.0 }], [1, { Raw_PV: 1100.0 }], [1, { Raw_PV: 1100.0 }], [1, { Raw_PV: 1095.0 }]] }]
 }
+
 
 ];
 
